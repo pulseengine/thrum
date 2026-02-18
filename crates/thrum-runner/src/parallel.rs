@@ -1086,16 +1086,15 @@ pub mod pipeline {
         emit_state_change(event_bus, &task, &prev_status, "implementing");
 
         // --- Trace: Requirement record ---
-        if task.requirement_id.is_some() {
-            emit_trace(
-                task_store.db(),
-                &task,
-                TraceArtifact::Requirement {
-                    title: task.title.clone(),
-                    description: task.description.clone(),
-                },
-            );
-        }
+        // Always emit — when no explicit requirement_id, the task itself is the requirement.
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Requirement {
+                title: task.title.clone(),
+                description: task.description.clone(),
+            },
+        );
 
         // --- Trace: Design record (task description serves as design rationale) ---
         emit_trace(
