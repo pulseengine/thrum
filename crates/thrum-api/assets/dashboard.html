@@ -254,32 +254,130 @@
         }
     });
 
-    // ── SSE for Agent Activity & Event Stream ───────────────────
+    // ── WebSocket + SSE Fallback for Agent Activity & Event Stream ──
     var agents = {};
     var MAX_LOG_LINES = 200;
     var MAX_AGENT_LOG = 50;
 
-    var evtSource = new EventSource('/api/v1/events/stream');
+    // Connection state
+    var ws = null;
+    var evtSource = null;
+    var wsReconnectDelay = 1000;
+    var wsMaxReconnectDelay = 30000;
+    var wsReconnectTimer = null;
+    var usingWebSocket = false;
 
-    evtSource.addEventListener('pipeline_event', function(e) {
-        var event = JSON.parse(e.data);
-        handleEvent(event);
-    });
+    function setConnected(connected) {
+        var dot = document.getElementById('conn-dot');
+        if (connected) {
+            dot.classList.add('connected');
+            dot.classList.remove('disconnected');
+        } else {
+            dot.classList.remove('connected');
+            dot.classList.add('disconnected');
+        }
+    }
 
-    evtSource.addEventListener('lagged', function(e) {
-        var info = JSON.parse(e.data);
-        appendLog('warn', 'Skipped ' + info.skipped + ' events (client lagged)');
-    });
+    // ── WebSocket connection ────────────────────────────────────
+    function connectWebSocket() {
+        var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        var url = proto + '//' + location.host + '/ws';
 
-    evtSource.onopen = function() {
-        document.getElementById('conn-dot').classList.add('connected');
-        document.getElementById('conn-dot').classList.remove('disconnected');
-    };
+        try {
+            ws = new WebSocket(url);
+        } catch (e) {
+            // WebSocket not available, fall back to SSE
+            connectSSE();
+            return;
+        }
 
-    evtSource.onerror = function() {
-        document.getElementById('conn-dot').classList.remove('connected');
-        document.getElementById('conn-dot').classList.add('disconnected');
-    };
+        ws.onopen = function() {
+            usingWebSocket = true;
+            wsReconnectDelay = 1000; // reset backoff on success
+            setConnected(true);
+            // Close any SSE fallback that might be running
+            if (evtSource) {
+                evtSource.close();
+                evtSource = null;
+            }
+        };
+
+        ws.onmessage = function(e) {
+            var msg;
+            try { msg = JSON.parse(e.data); } catch (_) { return; }
+
+            if (msg.type === 'event') {
+                handleEvent(msg.data);
+            } else if (msg.type === 'lagged') {
+                appendLog('warn', 'Skipped ' + msg.skipped + ' events (client lagged)');
+            } else if (msg.type === 'pong') {
+                // heartbeat response, no action needed
+            } else if (msg.type === 'error') {
+                appendLog('error', 'WS error: ' + msg.message);
+            }
+        };
+
+        ws.onclose = function() {
+            setConnected(false);
+            ws = null;
+            // Reconnect with exponential backoff
+            wsReconnectTimer = setTimeout(function() {
+                wsReconnectDelay = Math.min(wsReconnectDelay * 2, wsMaxReconnectDelay);
+                connectWebSocket();
+            }, wsReconnectDelay);
+        };
+
+        ws.onerror = function() {
+            // onerror is always followed by onclose, which handles reconnect.
+            // If this is the very first connection attempt and it fails,
+            // fall back to SSE immediately.
+            if (!usingWebSocket && !evtSource) {
+                if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+                ws.close();
+                ws = null;
+                connectSSE();
+            }
+        };
+    }
+
+    // ── SSE fallback ────────────────────────────────────────────
+    function connectSSE() {
+        if (evtSource) return; // already connected
+
+        evtSource = new EventSource('/api/v1/events/stream');
+
+        evtSource.addEventListener('pipeline_event', function(e) {
+            var event = JSON.parse(e.data);
+            handleEvent(event);
+        });
+
+        evtSource.addEventListener('lagged', function(e) {
+            var info = JSON.parse(e.data);
+            appendLog('warn', 'Skipped ' + info.skipped + ' events (client lagged)');
+        });
+
+        evtSource.onopen = function() {
+            setConnected(true);
+        };
+
+        evtSource.onerror = function() {
+            setConnected(false);
+        };
+    }
+
+    // ── Send command via WebSocket ──────────────────────────────
+    function wsSendCommand(command, payload) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            var msg = { command: command };
+            if (payload) msg.payload = payload;
+            ws.send(JSON.stringify(msg));
+            return true;
+        }
+        return false;
+    }
+
+    // Start connection (WebSocket first, SSE as fallback)
+    connectWebSocket();
 
     // ── Event Router ────────────────────────────────────────────
     function handleEvent(event) {

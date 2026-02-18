@@ -7,6 +7,7 @@
 mod a2a;
 mod dashboard;
 mod sse;
+mod ws;
 
 use axum::{
     Json, Router,
@@ -125,8 +126,10 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/traces/matrix", get(trace_matrix))
         .route("/api/v1/traces/needs.json", get(trace_needs_json))
         .route("/api/v1/sync", post(trigger_sync))
-        // SSE event stream
+        // SSE event stream (kept for backwards compatibility)
         .route("/api/v1/events/stream", get(sse::event_stream))
+        // WebSocket endpoint for bidirectional communication
+        .route("/ws", get(ws::ws_handler))
         // A2A protocol endpoints
         .route("/.well-known/agent.json", get(a2a::agent_card))
         .route("/a2a", post(a2a::jsonrpc_handler))
@@ -927,7 +930,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_dashboard_includes_sse() {
+    async fn unified_dashboard_includes_websocket_and_sse_fallback() {
         let (state, _dir) = test_state();
         let app = api_router(state);
 
@@ -946,9 +949,14 @@ mod tests {
             .await
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
-        // Unified dashboard includes SSE wiring from the old live page
+        // Dashboard connects via WebSocket first
+        assert!(html.contains("WebSocket"));
+        assert!(html.contains("connectWebSocket"));
+        assert!(html.contains("/ws"));
+        // SSE fallback is still present
         assert!(html.contains("EventSource"));
         assert!(html.contains("/api/v1/events/stream"));
+        assert!(html.contains("connectSSE"));
         assert!(html.contains("agent-grid"));
         // Also still has HTMX polling partials
         assert!(html.contains("partials/budget"));
