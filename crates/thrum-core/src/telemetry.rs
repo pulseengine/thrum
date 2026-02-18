@@ -299,6 +299,9 @@ pub struct TraceFilter {
     pub target_prefix: Option<String>,
     /// Filter by field key=value (e.g., "task.id=42").
     pub field_filter: Option<(String, String)>,
+    /// When true, only include pipeline-meaningful events (gate results,
+    /// state transitions, errors) and filter out generic infrastructure noise.
+    pub pipeline_only: bool,
 }
 
 impl TraceFilter {
@@ -333,8 +336,143 @@ impl TraceFilter {
                 return false;
             }
         }
+        if self.pipeline_only && !is_pipeline_event(event) {
+            return false;
+        }
         true
     }
+}
+
+/// Check whether a stored trace event represents a meaningful pipeline event
+/// (gate results, state transitions, errors, warnings) vs generic infrastructure
+/// noise (config loading, CLI invocations, debug output).
+///
+/// Pipeline-meaningful events include:
+/// - Any ERROR or WARN level event
+/// - Events with pipeline-specific fields (task.id, gate.level, pipeline.stage, etc.)
+/// - Events whose message matches known pipeline patterns (state transitions, gate pass/fail)
+pub fn is_pipeline_event(event: &StoredTraceEvent) -> bool {
+    // Errors and warnings are always meaningful
+    if let Some(ref level) = event.level {
+        let upper = level.to_uppercase();
+        if upper == "ERROR" || upper == "WARN" {
+            return true;
+        }
+    }
+
+    // Events with pipeline-specific structured fields are meaningful
+    if let serde_json::Value::Object(ref map) = event.fields {
+        let pipeline_fields = [
+            attrs::TASK_ID,
+            attrs::GATE_LEVEL,
+            attrs::GATE_PASSED,
+            attrs::PIPELINE_STAGE,
+            attrs::CHECK_NAME,
+            attrs::CHECK_PASSED,
+            attrs::REQUIREMENT_ID,
+            attrs::GIT_COMMIT,
+        ];
+        for field in &pipeline_fields {
+            if map.contains_key(*field) {
+                return true;
+            }
+        }
+    }
+
+    // Check message content for known pipeline patterns
+    let msg = event
+        .message
+        .as_deref()
+        .or_else(|| event.fields.get("message").and_then(|v| v.as_str()))
+        .unwrap_or("");
+
+    let msg_lower = msg.to_lowercase();
+
+    // Pipeline-meaningful message patterns
+    static PIPELINE_PATTERNS: &[&str] = &[
+        "gate",
+        "state transition",
+        "task failed",
+        "task passed",
+        "task merged",
+        "task approved",
+        "task rejected",
+        "retry",
+        "convergence",
+        "budget",
+        "agent started",
+        "agent finished",
+        "checkpoint",
+        "approval",
+        "integration",
+        "ci polling",
+        "ci passed",
+        "ci failed",
+        "ci fix",
+        "ci escalated",
+        "pr #",
+        "rebase",
+        "sync started",
+        "sync completed",
+        "sync failed",
+    ];
+
+    for pattern in PIPELINE_PATTERNS {
+        if msg_lower.contains(pattern) {
+            return true;
+        }
+    }
+
+    // Check target module for pipeline-specific modules
+    if let Some(ref target) = event.target {
+        let target_lower = target.to_lowercase();
+        if target_lower.contains("engine::pipeline")
+            || target_lower.contains("gate")
+            || target_lower.contains("convergence")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Check whether an engine log message is pipeline-meaningful (for SSE filtering).
+///
+/// Returns true for messages about gate results, state changes, errors, budget,
+/// and other pipeline-level events. Returns false for generic infrastructure
+/// messages like "loaded pipeline config" or "invoking claude CLI".
+pub fn is_pipeline_log_message(message: &str) -> bool {
+    let msg_lower = message.to_lowercase();
+
+    // Infrastructure noise patterns to exclude
+    static INFRA_NOISE: &[&str] = &[
+        "loaded pipeline config",
+        "loaded repos config",
+        "invoking claude cli",
+        "spawning subprocess",
+        "reading config",
+        "initializing",
+        "starting http server",
+        "listening on",
+        "connected to",
+        "loading plugin",
+        "registering handler",
+        "parsing",
+        "compiling",
+        "opening database",
+        "trace directory",
+    ];
+
+    for noise in INFRA_NOISE {
+        if msg_lower.contains(noise) {
+            return false;
+        }
+    }
+
+    // If it doesn't match any noise pattern, keep it (inclusive by default
+    // for EngineLog events, since they are already curated by the engine)
+    true
 }
 
 /// Summary info about stored traces.
@@ -476,5 +614,174 @@ mod tests {
         assert!(display.contains("10:30:45"));
         assert!(display.contains("invoking claude CLI"));
         assert!(display.contains("prompt_len"));
+    }
+
+    // ── Pipeline Event Filter Tests ─────────────────────────────────────
+
+    #[test]
+    fn pipeline_filter_passes_errors() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("ERROR".into()),
+            message: Some("something broke".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_passes_warnings() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("WARN".into()),
+            message: Some("approaching budget limit".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_passes_gate_events() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("running checks".into()),
+            fields: serde_json::json!({"gate.level": "quality", "gate.passed": true}),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_passes_task_id_events() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("processing".into()),
+            fields: serde_json::json!({"task.id": "TASK-0042"}),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_passes_state_transition_message() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("state transition: pending -> implementing".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_rejects_infra_noise() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("loaded repos config from configs/repos.toml".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: Some("thrum_cli::config".into()),
+            span: None,
+            spans: None,
+        };
+        assert!(!is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_rejects_generic_info() {
+        // A generic INFO event with no pipeline-specific content
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("opening database at thrum.redb".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: Some("thrum_db".into()),
+            span: None,
+            spans: None,
+        };
+        assert!(!is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_passes_gate_target() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("running cargo test".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: Some("thrum_runner::gate".into()),
+            span: None,
+            spans: None,
+        };
+        assert!(is_pipeline_event(&event));
+    }
+
+    #[test]
+    fn pipeline_filter_with_trace_filter() {
+        let event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("reading config file".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: Some("thrum_cli".into()),
+            span: None,
+            spans: None,
+        };
+        let filter = TraceFilter {
+            pipeline_only: true,
+            ..Default::default()
+        };
+        assert!(!filter.matches(&event));
+
+        let gate_event = StoredTraceEvent {
+            timestamp: None,
+            level: Some("INFO".into()),
+            message: Some("gate quality passed".into()),
+            fields: serde_json::Value::Object(Default::default()),
+            target: None,
+            span: None,
+            spans: None,
+        };
+        assert!(filter.matches(&gate_event));
+    }
+
+    // ── Pipeline Log Message Filter Tests ───────────────────────────────
+
+    #[test]
+    fn pipeline_log_rejects_infra_noise() {
+        assert!(!is_pipeline_log_message(
+            "loaded pipeline config from configs/pipeline.toml"
+        ));
+        assert!(!is_pipeline_log_message(
+            "invoking claude CLI for TASK-0001"
+        ));
+        assert!(!is_pipeline_log_message("spawning subprocess: cargo test"));
+        assert!(!is_pipeline_log_message(
+            "starting http server on 0.0.0.0:3000"
+        ));
+        assert!(!is_pipeline_log_message("opening database at thrum.redb"));
+    }
+
+    #[test]
+    fn pipeline_log_passes_meaningful_messages() {
+        assert!(is_pipeline_log_message("task TASK-0001 failed gate 1"));
+        assert!(is_pipeline_log_message("budget exhausted, pausing engine"));
+        assert!(is_pipeline_log_message("approaching budget ceiling"));
+        assert!(is_pipeline_log_message("agent-1 started on TASK-0001"));
     }
 }

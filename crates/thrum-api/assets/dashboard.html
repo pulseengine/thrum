@@ -74,7 +74,8 @@
 
         <!-- Task Queue — polls every 15s, morph preserves dropdowns/checkboxes -->
         <div class="section">
-            <h2>Task Queue</h2>
+            <h2 title="All tasks in the pipeline with their current status, retry count, and available actions. Tasks move through: Pending → Implementing → Gate 1 → Review → Gate 2 → Approval → Integration → Merged.">Task Queue</h2>
+            <p class="section-description">Tasks progressing through the pipeline — click a row for details</p>
             <!-- Action result lives OUTSIDE the morphed container so morph cycles don't clear it -->
             <div id="task-action-result"></div>
             <div id="task-table"
@@ -87,7 +88,8 @@
 
         <!-- Agent Activity — real-time via SSE -->
         <div class="section">
-            <h2>Agent Activity <span class="section-badge" id="agent-count"></span></h2>
+            <h2 title="Live view of AI agents working on tasks. Each card shows the agent's current pipeline stage, file changes, and real-time output. Updates automatically via Server-Sent Events.">Agent Activity <span class="section-badge" id="agent-count"></span></h2>
+            <p class="section-description">Live AI agent sessions — cards update in real-time as agents implement, review, and gate-check tasks</p>
             <div id="agent-grid" class="agent-grid">
                 <div class="empty" id="no-agents">Waiting for agent events&hellip;</div>
             </div>
@@ -95,7 +97,8 @@
 
         <!-- Remote Sync Controls -->
         <div class="section">
-            <h2>Remote Sync</h2>
+            <h2 title="Trigger a git fetch + rebase for repository branches. Pulls upstream changes from the remote and rebases active task branches. Conflicts are resolved by a rebase agent.">Remote Sync</h2>
+            <p class="section-description">Fetch upstream changes and rebase active task branches onto updated main</p>
             <div class="sync-controls">
                 <input type="text" id="sync-repo" class="sync-input" placeholder="repo name (e.g. loom)">
                 <button class="btn btn-sync" onclick="triggerSync()">Sync Now</button>
@@ -105,7 +108,8 @@
 
         <!-- Memory Entries — polls every 30s, morph preserves form inputs -->
         <div class="section">
-            <h2>Memory</h2>
+            <h2 title="Persistent context entries used by agents across retries. Stores error patterns, architectural decisions, and contextual hints so agents learn from previous failures instead of repeating mistakes.">Memory</h2>
+            <p class="section-description">Persistent context for agents — error patterns, decisions, and hints that carry across retries</p>
             <div id="memory-section"
                  hx-get="/dashboard/partials/memory"
                  hx-trigger="load, every 30s"
@@ -127,7 +131,8 @@
 
         <!-- Activity Log — recent traces polled + live events via SSE -->
         <div class="section">
-            <h2>Activity Log</h2>
+            <h2 title="Pipeline events showing gate results (pass/fail), task state transitions, errors, and CI status updates. Generic infrastructure messages are filtered out — only meaningful pipeline activity is shown.">Pipeline Events</h2>
+            <p class="section-description">Gate results, state transitions, and errors — filtered to meaningful pipeline activity</p>
             <div id="activity-log"
                  hx-get="/dashboard/partials/activity"
                  hx-trigger="load, every 10s"
@@ -325,9 +330,12 @@
         }
         else if (kind.EngineLog) {
             var d = kind.EngineLog;
-            var level = d.level === 'Error' ? 'error' :
-                        d.level === 'Warn' ? 'warn' : 'info';
-            appendLog(level, d.message);
+            // Filter out generic infrastructure noise — only show pipeline-meaningful messages
+            if (isPipelineLogMessage(d.message)) {
+                var level = d.level === 'Error' ? 'error' :
+                            d.level === 'Warn' ? 'warn' : 'info';
+                appendLog(level, d.message);
+            }
         }
         // Sync events
         else if (kind.SyncStarted) {
@@ -529,6 +537,37 @@
     // ── Helpers ─────────────────────────────────────────────────
     function cssId(s) {
         return String(s).replace(/[^a-zA-Z0-9-]/g, '_');
+    }
+
+    // Filter out generic infrastructure noise from EngineLog messages.
+    // Returns true for pipeline-meaningful messages (gate results, state changes,
+    // errors, budget events). Returns false for config loading, CLI invocations, etc.
+    var INFRA_NOISE_PATTERNS = [
+        'loaded pipeline config',
+        'loaded repos config',
+        'invoking claude cli',
+        'spawning subprocess',
+        'reading config',
+        'initializing',
+        'starting http server',
+        'listening on',
+        'connected to',
+        'loading plugin',
+        'registering handler',
+        'parsing',
+        'compiling',
+        'opening database',
+        'trace directory'
+    ];
+
+    function isPipelineLogMessage(message) {
+        var lower = message.toLowerCase();
+        for (var i = 0; i < INFRA_NOISE_PATTERNS.length; i++) {
+            if (lower.indexOf(INFRA_NOISE_PATTERNS[i]) >= 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // ── Sync Controls ───────────────────────────────────────────

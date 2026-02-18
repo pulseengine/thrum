@@ -734,7 +734,8 @@ async fn tasks_partial(State(state): State<Arc<ApiState>>) -> Result<Html<String
     Ok(Html(html))
 }
 
-/// Activity log — recent trace events rendered as log lines.
+/// Activity log — recent pipeline-meaningful events (gate results, state
+/// transitions, errors). Generic infrastructure traces are filtered out.
 async fn activity_partial(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Html<String>, DashboardError> {
@@ -744,6 +745,7 @@ async fn activity_partial(
         level: None,
         target_prefix: None,
         field_filter: None,
+        pipeline_only: true,
     };
 
     let events = reader.read_events(&filter).unwrap_or_default();

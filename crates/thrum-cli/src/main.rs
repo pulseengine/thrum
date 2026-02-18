@@ -1513,6 +1513,7 @@ fn cmd_traces(trace_dir: &Path, action: TracesAction) -> Result<()> {
                 level,
                 target_prefix: target,
                 field_filter,
+                pipeline_only: false,
             };
 
             let events = reader.read_events(&trace_filter)?;

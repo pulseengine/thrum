@@ -515,6 +515,7 @@ async fn list_traces(
         level: query.level,
         target_prefix: query.target,
         field_filter: None,
+        pipeline_only: false,
     };
 
     let events = reader.read_events(&filter)?;
