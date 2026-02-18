@@ -290,12 +290,24 @@ struct TaskResponse {
     requirement_id: Option<String>,
     acceptance_criteria: Vec<String>,
     tagged_criteria: Vec<thrum_core::verification::TaggedCriterion>,
+    /// Structured verification report aggregating per-criterion results.
+    /// `None` if no tagged criteria are present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_report: Option<thrum_core::verification::VerificationReport>,
     created_at: String,
     updated_at: String,
 }
 
 impl From<Task> for TaskResponse {
     fn from(t: Task) -> Self {
+        let verification_report = if t.tagged_criteria.is_empty() {
+            None
+        } else {
+            Some(thrum_core::verification::VerificationReport::from_criteria(
+                t.id.0,
+                &t.tagged_criteria,
+            ))
+        };
         Self {
             id: t.id.0,
             repo: t.repo.to_string(),
@@ -306,6 +318,7 @@ impl From<Task> for TaskResponse {
             requirement_id: t.requirement_id,
             acceptance_criteria: t.acceptance_criteria,
             tagged_criteria: t.tagged_criteria,
+            verification_report,
             created_at: t.created_at.to_rfc3339(),
             updated_at: t.updated_at.to_rfc3339(),
         }

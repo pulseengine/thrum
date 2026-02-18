@@ -7,6 +7,26 @@
 //! "Hope someone reads the code" is not acceptable.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// How strictly the pre-dispatch audit validates criteria.
+///
+/// In `Strict` mode, any untagged or vague criterion causes the audit to fail.
+/// In `Lenient` mode, untagged criteria are auto-enriched and warnings are
+/// recorded but the audit still passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditLevel {
+    /// Reject tasks with untagged or vague criteria.
+    Strict,
+    /// Warn but allow tasks through (auto-enrich untagged criteria).
+    Lenient,
+}
+
+impl Default for AuditLevel {
+    fn default() -> Self {
+        Self::Strict
+    }
+}
 
 /// How an acceptance criterion will be verified.
 ///
@@ -138,6 +158,107 @@ pub struct CriterionVerification {
     pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
+// ─── Verification report ─────────────────────────────────────────────────
+
+/// Structured verification report aggregating per-criterion results.
+///
+/// Generated after gates run, this provides a single snapshot of which
+/// acceptance criteria were verified, which failed, and which remain pending.
+/// Used by the dashboard and audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReport {
+    /// Task ID this report is for.
+    pub task_id: i64,
+    /// Per-criterion verification entries.
+    pub entries: Vec<VerificationReportEntry>,
+    /// Overall counts.
+    pub verified_count: usize,
+    pub failed_count: usize,
+    pub pending_count: usize,
+    pub total_count: usize,
+}
+
+/// A single entry in a verification report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReportEntry {
+    /// The criterion description.
+    pub description: String,
+    /// The verification tag.
+    pub tag: VerificationTag,
+    /// Current status: "verified", "failed", or "pending".
+    pub status: String,
+    /// Which checks contributed to this criterion's verification.
+    pub check_names: Vec<String>,
+}
+
+impl VerificationReport {
+    /// Build a report from a task's tagged criteria.
+    pub fn from_criteria(task_id: i64, criteria: &[TaggedCriterion]) -> Self {
+        let (verified_count, failed_count, pending_count, total_count) =
+            verification_summary(criteria);
+
+        let entries = criteria
+            .iter()
+            .map(|tc| VerificationReportEntry {
+                description: tc.description.clone(),
+                tag: tc.tag,
+                status: tc.status_label().to_string(),
+                check_names: tc
+                    .verifications
+                    .iter()
+                    .map(|v| v.check_name.clone())
+                    .collect(),
+            })
+            .collect();
+
+        Self {
+            task_id,
+            entries,
+            verified_count,
+            failed_count,
+            pending_count,
+            total_count,
+        }
+    }
+
+    /// Whether all criteria are verified.
+    pub fn all_verified(&self) -> bool {
+        self.verified_count == self.total_count && self.total_count > 0
+    }
+
+    /// Whether any criteria failed.
+    pub fn has_failures(&self) -> bool {
+        self.failed_count > 0
+    }
+}
+
+impl fmt::Display for VerificationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Verification Report (TASK-{:04}): {}/{} verified, {} failed, {} pending",
+            self.task_id,
+            self.verified_count,
+            self.total_count,
+            self.failed_count,
+            self.pending_count
+        )?;
+        for entry in &self.entries {
+            let icon = match entry.status.as_str() {
+                "verified" => "✓",
+                "failed" => "✗",
+                _ => "○",
+            };
+            write!(f, "  {icon} {} {}", entry.description, entry.tag)?;
+            if !entry.check_names.is_empty() {
+                write!(f, " [{}]", entry.check_names.join(", "))?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
 // ─── Parsing ────────────────────────────────────────────────────────────
 
 /// Parse a tagged criterion from a string like "Tests pass (TEST)".
@@ -192,7 +313,49 @@ pub struct AuditResult {
     pub tagged_criteria: Vec<TaggedCriterion>,
 }
 
+/// Patterns that indicate a vague, non-measurable criterion.
+///
+/// If a criterion description (lowercased) contains any of these,
+/// the audit flags it as vague and asks for a concrete, measurable version.
+const VAGUE_PATTERNS: &[&str] = &[
+    "make it better",
+    "improve",
+    "fix stuff",
+    "clean up",
+    "looks good",
+    "should work",
+    "make it fast",
+    "make it nice",
+    "do it right",
+    "handle edge cases",
+    "be robust",
+    "work properly",
+    "good enough",
+    "as expected",
+];
+
+/// Minimum description length (characters) for a criterion to be considered
+/// concrete. Very short criteria like "fast" or "works" are likely vague.
+const MIN_CRITERION_LENGTH: usize = 10;
+
+/// Check if a criterion description is vague or non-measurable.
+pub fn is_vague_criterion(description: &str) -> bool {
+    let lower = description.to_lowercase();
+    let trimmed = lower.trim();
+
+    // Too short to be measurable
+    if trimmed.len() < MIN_CRITERION_LENGTH {
+        return true;
+    }
+
+    // Contains known vague patterns
+    VAGUE_PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
 /// Audit acceptance criteria before a task moves from Pending to Implementing.
+///
+/// Uses `AuditLevel::Strict` by default. See [`audit_criteria_with_level`]
+/// for configurable strictness.
 ///
 /// Validates that:
 /// 1. Every criterion has a verification tag.
@@ -200,6 +363,15 @@ pub struct AuditResult {
 ///
 /// Returns an `AuditResult` with feedback if the audit fails.
 pub fn audit_criteria(criteria: &[String]) -> AuditResult {
+    audit_criteria_with_level(criteria, AuditLevel::Strict)
+}
+
+/// Audit acceptance criteria with configurable strictness.
+///
+/// In `Strict` mode, untagged or vague criteria cause the audit to fail.
+/// In `Lenient` mode, untagged criteria are auto-enriched and warnings are
+/// recorded in feedback, but the audit passes.
+pub fn audit_criteria_with_level(criteria: &[String], level: AuditLevel) -> AuditResult {
     if criteria.is_empty() {
         return AuditResult {
             passed: true,
@@ -221,29 +393,23 @@ pub fn audit_criteria(criteria: &[String]) -> AuditResult {
     }
 
     // Check for vague criteria
-    let vague_patterns = [
-        "make it better",
-        "improve",
-        "fix stuff",
-        "clean up",
-        "looks good",
-        "should work",
-    ];
-
     for tc in &tagged {
-        let lower = tc.description.to_lowercase();
-        for pattern in &vague_patterns {
-            if lower.contains(pattern) {
-                feedback.push(format!(
-                    "Vague criterion: \"{}\". Make it concrete and measurable.",
-                    tc.description
-                ));
-                break;
-            }
+        if is_vague_criterion(&tc.description) {
+            feedback.push(format!(
+                "Vague criterion: \"{}\". Make it concrete and measurable.",
+                tc.description
+            ));
         }
     }
 
-    let passed = untagged.is_empty() && feedback.is_empty();
+    let passed = match level {
+        AuditLevel::Strict => untagged.is_empty() && feedback.is_empty(),
+        AuditLevel::Lenient => {
+            // In lenient mode, we still report issues but pass the audit.
+            // Untagged criteria should have been enriched by the caller.
+            true
+        }
+    };
 
     AuditResult {
         passed,
@@ -617,5 +783,218 @@ mod tests {
             verifications: Vec::new(),
         };
         assert_eq!(tc.to_tagged_string(), "All tests pass (TEST)");
+    }
+
+    // ─── VerificationReport tests ───────────────────────────────────────
+
+    #[test]
+    fn verification_report_from_criteria() {
+        let criteria = vec![
+            TaggedCriterion {
+                description: "Tests pass".into(),
+                tag: VerificationTag::Test,
+                verifications: vec![CriterionVerification {
+                    check_name: "cargo_test".into(),
+                    passed: true,
+                    timestamp: chrono::Utc::now(),
+                }],
+            },
+            TaggedCriterion {
+                description: "No warnings".into(),
+                tag: VerificationTag::Lint,
+                verifications: Vec::new(),
+            },
+        ];
+
+        let report = VerificationReport::from_criteria(42, &criteria);
+        assert_eq!(report.task_id, 42);
+        assert_eq!(report.total_count, 2);
+        assert_eq!(report.verified_count, 1);
+        assert_eq!(report.pending_count, 1);
+        assert_eq!(report.failed_count, 0);
+        assert!(!report.all_verified());
+        assert!(!report.has_failures());
+    }
+
+    #[test]
+    fn verification_report_all_verified() {
+        let criteria = vec![TaggedCriterion {
+            description: "Tests pass".into(),
+            tag: VerificationTag::Test,
+            verifications: vec![CriterionVerification {
+                check_name: "cargo_test".into(),
+                passed: true,
+                timestamp: chrono::Utc::now(),
+            }],
+        }];
+
+        let report = VerificationReport::from_criteria(1, &criteria);
+        assert!(report.all_verified());
+    }
+
+    #[test]
+    fn verification_report_display() {
+        let criteria = vec![TaggedCriterion {
+            description: "Tests pass".into(),
+            tag: VerificationTag::Test,
+            verifications: vec![CriterionVerification {
+                check_name: "cargo_test".into(),
+                passed: true,
+                timestamp: chrono::Utc::now(),
+            }],
+        }];
+
+        let report = VerificationReport::from_criteria(42, &criteria);
+        let display = format!("{report}");
+        assert!(display.contains("TASK-0042"));
+        assert!(display.contains("1/1 verified"));
+        assert!(display.contains("Tests pass"));
+    }
+
+    // ─── AuditLevel tests ───────────────────────────────────────────────
+
+    #[test]
+    fn audit_lenient_passes_with_untagged() {
+        let criteria = vec!["Some untagged criterion that is long enough".into()];
+        let result = audit_criteria_with_level(&criteria, AuditLevel::Lenient);
+        assert!(result.passed);
+        assert!(!result.feedback.is_empty()); // Still reports issues
+    }
+
+    #[test]
+    fn audit_strict_rejects_untagged() {
+        let criteria = vec!["Some untagged criterion that is long enough".into()];
+        let result = audit_criteria_with_level(&criteria, AuditLevel::Strict);
+        assert!(!result.passed);
+    }
+
+    // ─── Vague detection tests ──────────────────────────────────────────
+
+    #[test]
+    fn vague_detection_short_criterion() {
+        assert!(is_vague_criterion("fast"));
+        assert!(is_vague_criterion("works"));
+        assert!(is_vague_criterion("ok"));
+    }
+
+    #[test]
+    fn vague_detection_known_patterns() {
+        assert!(is_vague_criterion("Make it better somehow please"));
+        assert!(is_vague_criterion("Should work properly in all cases"));
+        assert!(is_vague_criterion("Handle edge cases for the feature"));
+        assert!(is_vague_criterion("Make it fast and responsive"));
+    }
+
+    #[test]
+    fn vague_detection_concrete_is_not_vague() {
+        assert!(!is_vague_criterion("P99 latency below 50ms on /api/tasks"));
+        assert!(!is_vague_criterion("No clippy warnings in crate"));
+        assert!(!is_vague_criterion("All unit tests pass without failures"));
+    }
+
+    #[test]
+    fn audit_rejects_very_short_criteria() {
+        let criteria = vec!["fast (BENCH)".into()];
+        let result = audit_criteria(&criteria);
+        assert!(!result.passed);
+        assert!(result.feedback[0].contains("Vague"));
+    }
+
+    #[test]
+    fn audit_rejects_new_vague_patterns() {
+        let criteria = vec!["Handle edge cases properly (TEST)".into()];
+        let result = audit_criteria(&criteria);
+        assert!(!result.passed);
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Strategy to generate a random VerificationTag.
+    fn arb_tag() -> impl Strategy<Value = VerificationTag> {
+        prop_oneof![
+            Just(VerificationTag::Test),
+            Just(VerificationTag::Lint),
+            Just(VerificationTag::Bench),
+            Just(VerificationTag::Manual),
+            Just(VerificationTag::Browser),
+            Just(VerificationTag::Security),
+        ]
+    }
+
+    proptest! {
+        /// Tag → string → parse roundtrip always succeeds.
+        #[test]
+        fn tag_roundtrip(tag in arb_tag()) {
+            let tag_str = tag.as_tag_str();
+            // Extract inner: "(TEST)" → "TEST"
+            let inner = &tag_str[1..tag_str.len() - 1];
+            let parsed = VerificationTag::from_str_tag(inner).unwrap();
+            prop_assert_eq!(tag, parsed);
+        }
+
+        /// Tagged criterion → string → parse roundtrip.
+        #[test]
+        fn tagged_criterion_roundtrip(
+            desc in "[A-Za-z0-9 ]{10,50}",
+            tag in arb_tag(),
+        ) {
+            let tc = TaggedCriterion {
+                description: desc.clone(),
+                tag,
+                verifications: Vec::new(),
+            };
+            let s = tc.to_tagged_string();
+            let parsed = parse_tagged_criterion(&s).unwrap();
+            prop_assert_eq!(parsed.description.trim(), desc.trim());
+            prop_assert_eq!(parsed.tag, tag);
+        }
+
+        /// Enriched criteria always parse successfully.
+        #[test]
+        fn enriched_always_parses(desc in "[A-Za-z0-9 ]{5,50}") {
+            let criteria = vec![desc];
+            let enriched = enrich_criteria(&criteria);
+            for c in &enriched {
+                prop_assert!(parse_tagged_criterion(c).is_some(),
+                    "enriched criterion failed to parse: {c}");
+            }
+        }
+
+        /// Audit of all-tagged criteria with non-vague text always passes.
+        #[test]
+        fn audit_tagged_concrete_passes(
+            desc in "[A-Z][a-z]{15,40} passes correctly",
+            tag in arb_tag(),
+        ) {
+            let criterion = format!("{desc} {}", tag.as_tag_str());
+            let result = audit_criteria(&[criterion]);
+            // Should pass as long as the description is concrete (long enough, no vague patterns)
+            prop_assert!(result.passed, "audit failed for: {desc}");
+        }
+
+        /// map_gate_results preserves criterion count.
+        #[test]
+        fn map_preserves_count(count in 1usize..10) {
+            let criteria: Vec<TaggedCriterion> = (0..count)
+                .map(|i| TaggedCriterion {
+                    description: format!("Criterion {i}"),
+                    tag: VerificationTag::Test,
+                    verifications: Vec::new(),
+                })
+                .collect();
+            let checks = vec![crate::task::CheckResult {
+                name: "cargo_test".into(),
+                passed: true,
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }];
+            let mapped = map_gate_results(&criteria, &checks);
+            prop_assert_eq!(mapped.len(), count);
+        }
     }
 }

@@ -921,8 +921,34 @@ async fn task_detail_partial(
         escape_html(&task.description),
     );
 
-    // Show verification-tagged criteria with status icons
+    // Show verification-tagged criteria with status icons and progress bar
     if !task.tagged_criteria.is_empty() {
+        let report = thrum_core::verification::VerificationReport::from_criteria(
+            task.id.0,
+            &task.tagged_criteria,
+        );
+        let pct = if report.total_count > 0 {
+            (report.verified_count * 100) / report.total_count
+        } else {
+            0
+        };
+        let bar_color = if report.has_failures() {
+            "#ef4444"
+        } else if report.all_verified() {
+            "#22c55e"
+        } else {
+            "#3b82f6"
+        };
+        let _ = write!(
+            html,
+            "<div style=\"margin:8px 0;\">\
+             <div style=\"font-size:11px;color:var(--text-muted);margin-bottom:2px;\">\
+             {}/{} criteria verified</div>\
+             <div style=\"height:4px;background:var(--bg-secondary);border-radius:2px;\">\
+             <div style=\"height:4px;width:{pct}%;background:{bar_color};border-radius:2px;\"></div>\
+             </div></div>",
+            report.verified_count, report.total_count,
+        );
         html.push_str("<ul class=\"criteria\" style=\"list-style:none;padding-left:0;\">");
         for tc in &task.tagged_criteria {
             let icon = match tc.status_label() {

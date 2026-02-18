@@ -1460,13 +1460,24 @@ pub mod pipeline {
         if !task.tagged_criteria.is_empty() {
             task.tagged_criteria =
                 thrum_core::verification::map_gate_results(&task.tagged_criteria, &gate1.checks);
-            let (verified, failed, pending, total) =
-                thrum_core::verification::verification_summary(&task.tagged_criteria);
+            let report = thrum_core::verification::VerificationReport::from_criteria(
+                task.id.0,
+                &task.tagged_criteria,
+            );
             tracing::info!(
                 task_id = %task.id,
-                verified, failed, pending, total,
+                verified = report.verified_count,
+                failed = report.failed_count,
+                pending = report.pending_count,
+                total = report.total_count,
                 "mapped Gate 1 results to tagged criteria"
             );
+            if report.has_failures() {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "some tagged criteria failed verification at Gate 1"
+                );
+            }
             task.updated_at = Utc::now();
             task_store.update(&task)?;
         }
@@ -1621,13 +1632,24 @@ pub mod pipeline {
         if !task.tagged_criteria.is_empty() {
             task.tagged_criteria =
                 thrum_core::verification::map_gate_results(&task.tagged_criteria, &gate2.checks);
-            let (verified, failed, pending, total) =
-                thrum_core::verification::verification_summary(&task.tagged_criteria);
+            let report = thrum_core::verification::VerificationReport::from_criteria(
+                task.id.0,
+                &task.tagged_criteria,
+            );
             tracing::info!(
                 task_id = %task.id,
-                verified, failed, pending, total,
+                verified = report.verified_count,
+                failed = report.failed_count,
+                pending = report.pending_count,
+                total = report.total_count,
                 "mapped Gate 2 results to tagged criteria"
             );
+            if report.all_verified() {
+                tracing::info!(
+                    task_id = %task.id,
+                    "all tagged criteria verified after Gate 2"
+                );
+            }
             task.updated_at = Utc::now();
             task_store.update(&task)?;
         }
