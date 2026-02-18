@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use git2::{BranchType, MergeOptions, Repository, Signature};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// Git operations on a repository using libgit2.
 pub struct GitRepo {
@@ -354,6 +355,94 @@ impl GitRepo {
     }
 }
 
+/// Filesystem-level check for recently modified source files in a worktree.
+///
+/// This is a git-independent fallback used when both `is_clean()` and
+/// `has_commits_beyond_main()` report no changes. If the git index is stale
+/// or corrupted (e.g. due to lock contention between concurrent agents), this
+/// catches the case where real files were modified on disk.
+///
+/// Checks for common source file extensions modified within the last 24 hours.
+/// Returns `true` if any modified source files are found, `false` otherwise.
+/// Never errors — returns `false` on any I/O failure.
+pub fn has_modified_source_files(work_dir: &Path) -> bool {
+    let cutoff = match SystemTime::now().checked_sub(std::time::Duration::from_secs(24 * 3600)) {
+        Some(t) => t,
+        None => return false,
+    };
+
+    // Source extensions we care about — if any of these were recently touched,
+    // the agent likely did real work.
+    let source_extensions: &[&str] = &[
+        "rs", "toml", "md", "json", "yaml", "yml", "ts", "tsx", "js", "jsx", "py", "go", "c",
+        "cpp", "h", "hpp", "java", "kt", "swift", "sh", "css", "html", "sql", "lock",
+    ];
+
+    walk_for_recent_sources(work_dir, &cutoff, source_extensions, 0)
+}
+
+/// Recursively walk directories looking for recently modified source files.
+/// Limits recursion depth to avoid traversing deeply nested node_modules etc.
+fn walk_for_recent_sources(
+    dir: &Path,
+    cutoff: &SystemTime,
+    extensions: &[&str],
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 8;
+    if depth > MAX_DEPTH {
+        return false;
+    }
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+
+        // Skip hidden dirs and common noise directories
+        if name_str.starts_with('.')
+            || name_str == "target"
+            || name_str == "node_modules"
+            || name_str == "__pycache__"
+        {
+            continue;
+        }
+
+        if path.is_dir() {
+            if walk_for_recent_sources(&path, cutoff, extensions, depth + 1) {
+                return true;
+            }
+        } else if path.is_file() {
+            // Check extension
+            let ext_match = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| extensions.contains(&ext));
+            if !ext_match {
+                continue;
+            }
+            // Check mtime
+            if let Ok(meta) = path.metadata()
+                && let Ok(mtime) = meta.modified()
+                && mtime > *cutoff
+            {
+                tracing::debug!(
+                    path = %path.display(),
+                    "found recently modified source file"
+                );
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +576,56 @@ mod tests {
             .unwrap();
         let branch_sha = branch.get().target().unwrap().to_string();
         assert_eq!(branch_sha, advanced_sha);
+    }
+
+    #[test]
+    fn has_modified_source_files_detects_recent_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        // Empty directory — no source files
+        assert!(!super::has_modified_source_files(p));
+
+        // Write a non-source file — should not match
+        std::fs::write(p.join("readme.txt"), "hello").unwrap();
+        assert!(!super::has_modified_source_files(p));
+
+        // Write a source file — should match (mtime is now)
+        std::fs::write(p.join("lib.rs"), "fn main() {}").unwrap();
+        assert!(super::has_modified_source_files(p));
+    }
+
+    #[test]
+    fn has_modified_source_files_ignores_hidden_and_target_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        // Create a source file inside .git/ — should be ignored
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join(".git/config.rs"), "fn git() {}").unwrap();
+        assert!(!super::has_modified_source_files(p));
+
+        // Create a source file inside target/ — should be ignored
+        std::fs::create_dir_all(p.join("target")).unwrap();
+        std::fs::write(p.join("target/build.rs"), "fn build() {}").unwrap();
+        assert!(!super::has_modified_source_files(p));
+    }
+
+    #[test]
+    fn has_modified_source_files_detects_nested_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        // Create a nested source file
+        std::fs::create_dir_all(p.join("src/core")).unwrap();
+        std::fs::write(p.join("src/core/main.rs"), "fn main() {}").unwrap();
+        assert!(super::has_modified_source_files(p));
+    }
+
+    #[test]
+    fn has_modified_source_files_nonexistent_dir() {
+        // Non-existent directory — should return false, not panic
+        let p = Path::new("/nonexistent/path/that/does/not/exist");
+        assert!(!super::has_modified_source_files(p));
     }
 }

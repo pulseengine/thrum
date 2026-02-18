@@ -1346,18 +1346,45 @@ pub mod pipeline {
                             true // fail-safe: assume dirty
                         }
                     };
-                    let commits = match g.has_commits_beyond_main() {
+                    // Retry once after a short delay if commit check fails
+                    // (transient index lock from concurrent agents).
+                    let commits_result = g.has_commits_beyond_main().or_else(|e| {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            error = %e,
+                            "has_commits_beyond_main failed, retrying after 1s (likely index lock)"
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        g.has_commits_beyond_main()
+                    });
+                    let commits = match commits_result {
                         Ok(v) => v,
                         Err(e) => {
-                            tracing::warn!(
+                            tracing::error!(
                                 task_id = %task.id,
                                 error = %e,
-                                "has_commits_beyond_main failed — ignoring (dirty check is primary)"
+                                "has_commits_beyond_main failed twice — assuming commits exist (fail-safe)"
                             );
-                            false
+                            true // fail-safe: assume commits exist rather than discard work
                         }
                     };
-                    dirty || commits
+
+                    // Filesystem-level fallback: if git thinks no changes,
+                    // double-check by scanning for recently modified source files.
+                    // This catches cases where git index is stale or corrupted.
+                    let git_says_changes = dirty || commits;
+                    if git_says_changes {
+                        true
+                    } else {
+                        let fs_has_changes = crate::git::has_modified_source_files(&work_dir);
+                        if fs_has_changes {
+                            tracing::warn!(
+                                task_id = %task.id,
+                                "git reports no changes but filesystem has modified source files — preserving work (fail-safe)"
+                            );
+                        }
+                        git_says_changes || fs_has_changes
+                    }
                 }
                 Err(e) => {
                     tracing::error!(
