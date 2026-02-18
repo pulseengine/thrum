@@ -79,6 +79,17 @@
             </div>
         </div>
 
+        <!-- Traceability — V-model visualization -->
+        <div class="section">
+            <h2>Traceability</h2>
+            <div id="traceability-section"
+                 hx-get="/dashboard/partials/traceability"
+                 hx-trigger="load, every 30s"
+                 hx-swap="morph:innerHTML"
+                 hx-indicator="#poll-indicator">
+            </div>
+        </div>
+
         <!-- Activity Log — recent traces polled + live events via SSE -->
         <div class="section">
             <h2>Activity Log</h2>

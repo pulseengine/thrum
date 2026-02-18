@@ -71,6 +71,10 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
         .route("/dashboard/memory/decay", post(decay_memory_action))
         .route("/dashboard/budget/update", post(update_budget_action))
         .route("/dashboard/partials/config", get(config_partial))
+        .route(
+            "/dashboard/partials/traceability",
+            get(traceability_partial),
+        )
         .route("/dashboard/a2a/send", post(a2a_send_action))
 }
 
@@ -1406,6 +1410,192 @@ async fn a2a_send_action(
         task.id.0,
         escape_html(&task.title),
     )))
+}
+
+// ─── Traceability V-Model ─────────────────────────────────────────────
+
+/// V-model traceability visualization showing REQ→DESIGN→IMPL→TEST→PROOF→REVIEW chain.
+async fn traceability_partial(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Html<String>, DashboardError> {
+    let db = state.db();
+    let trace_store = thrum_db::trace_store::TraceStore::new(db);
+    let all_records = trace_store.list_all(None, None)?;
+
+    let mut html = String::with_capacity(4096);
+
+    if all_records.is_empty() {
+        html.push_str(
+            "<div class=\"empty\">No traceability records yet. \
+             Records are created as tasks move through the pipeline.</div>",
+        );
+        return Ok(Html(html));
+    }
+
+    // Build matrix from all records
+    let matrix = thrum_core::traceability::TraceabilityMatrix::from_records(&all_records);
+
+    // V-model visualization header
+    html.push_str(
+        "<div class=\"vmodel-container\">\
+         <div class=\"vmodel-header\">\
+         <h4>V-Model Traceability Chain</h4>\
+         <div class=\"vmodel-legend\">\
+         <span class=\"vmodel-legend-item vmodel-done\">&#x25cf; Done</span>\
+         <span class=\"vmodel-legend-item vmodel-pass\">&#x2714; Passed</span>\
+         <span class=\"vmodel-legend-item vmodel-fail\">&#x2718; Failed</span>\
+         <span class=\"vmodel-legend-item vmodel-pending\">&#x25cb; Pending</span>\
+         </div></div>",
+    );
+
+    // Group records by requirement
+    let mut by_req: std::collections::HashMap<String, Vec<&thrum_core::traceability::TraceRecord>> =
+        std::collections::HashMap::new();
+    for r in &all_records {
+        by_req.entry(r.requirement_id.clone()).or_default().push(r);
+    }
+
+    // V-model per requirement
+    let mut req_ids: Vec<_> = by_req.keys().cloned().collect();
+    req_ids.sort();
+
+    for req_id in &req_ids {
+        let records = &by_req[req_id];
+        let req_esc = escape_html(req_id);
+
+        // Determine which artifact types exist
+        let has_req = records.iter().any(|r| {
+            matches!(
+                r.artifact,
+                thrum_core::traceability::TraceArtifact::Requirement { .. }
+            )
+        });
+        let has_design = records.iter().any(|r| {
+            matches!(
+                r.artifact,
+                thrum_core::traceability::TraceArtifact::Design { .. }
+            )
+        });
+        let has_impl = records.iter().any(|r| {
+            matches!(
+                r.artifact,
+                thrum_core::traceability::TraceArtifact::Implementation { .. }
+            )
+        });
+        let test_status = records.iter().find_map(|r| {
+            if let thrum_core::traceability::TraceArtifact::Test { passed, .. } = &r.artifact {
+                Some(*passed)
+            } else {
+                None
+            }
+        });
+        let proof_status = records.iter().find_map(|r| {
+            if let thrum_core::traceability::TraceArtifact::Proof { passed, .. } = &r.artifact {
+                Some(*passed)
+            } else {
+                None
+            }
+        });
+        let review_status = records.iter().find_map(|r| {
+            if let thrum_core::traceability::TraceArtifact::Review { approved, .. } = &r.artifact {
+                Some(*approved)
+            } else {
+                None
+            }
+        });
+
+        let _ = write!(
+            html,
+            "<div class=\"vmodel-row\">\
+             <div class=\"vmodel-req-id\">{req_esc}</div>\
+             <div class=\"vmodel-chain\">",
+        );
+
+        // Each step in the V-model chain
+        let steps: &[(&str, Option<bool>)] = &[
+            ("REQ", if has_req { Some(true) } else { None }),
+            ("DESIGN", if has_design { Some(true) } else { None }),
+            ("IMPL", if has_impl { Some(true) } else { None }),
+            ("TEST", test_status),
+            ("PROOF", proof_status),
+            ("REVIEW", review_status),
+        ];
+
+        for (i, (label, status)) in steps.iter().enumerate() {
+            let (class, icon) = match status {
+                Some(true) => ("vmodel-step done", "&#x2714;"),
+                Some(false) => ("vmodel-step failed", "&#x2718;"),
+                None => ("vmodel-step pending", "&#x25cb;"),
+            };
+            let _ = write!(html, "<span class=\"{class}\">{icon} {label}</span>");
+            if i < steps.len() - 1 {
+                html.push_str("<span class=\"vmodel-arrow\">&#x2192;</span>");
+            }
+        }
+
+        html.push_str("</div></div>");
+    }
+
+    html.push_str("</div>");
+
+    // Traceability matrix table
+    if !matrix.entries.is_empty() {
+        html.push_str(
+            "<h4 style=\"margin-top:16px;\">Traceability Matrix</h4>\
+             <table class=\"task-table\">\
+             <thead><tr>\
+             <th>Requirement</th><th>Design</th><th>Implementation</th>\
+             <th>Test</th><th>Proof</th><th>Review</th>\
+             </tr></thead><tbody>",
+        );
+
+        for entry in &matrix.entries {
+            let req_esc = escape_html(&entry.requirement_id);
+            let design = entry
+                .design
+                .as_deref()
+                .map(|d| {
+                    let truncated: String = d.chars().take(40).collect();
+                    escape_html(&truncated)
+                })
+                .unwrap_or_else(|| "\u{2014}".to_string());
+            let impl_val = entry
+                .implementation_commit
+                .as_deref()
+                .map(|c| {
+                    let short: String = c.chars().take(8).collect();
+                    escape_html(&short)
+                })
+                .unwrap_or_else(|| "\u{2014}".to_string());
+            let test_val = entry
+                .test_status
+                .map(|b| if b { "&#x2714;" } else { "&#x2718;" })
+                .unwrap_or("\u{2014}");
+            let proof_val = entry
+                .proof_status
+                .map(|b| if b { "&#x2714;" } else { "&#x2718;" })
+                .unwrap_or("\u{2014}");
+            let review_val = entry
+                .review_status
+                .map(|b| if b { "&#x2714;" } else { "&#x2718;" })
+                .unwrap_or("\u{2014}");
+
+            let _ = write!(
+                html,
+                "<tr>\
+                 <td class=\"task-id\">{req_esc}</td>\
+                 <td>{design}</td>\
+                 <td><code>{impl_val}</code></td>\
+                 <td>{test_val}</td>\
+                 <td>{proof_val}</td>\
+                 <td>{review_val}</td>\
+                 </tr>",
+            );
+        }
+        html.push_str("</tbody></table>");
+    }
+
+    Ok(Html(html))
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────

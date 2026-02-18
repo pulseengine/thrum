@@ -106,6 +106,29 @@ impl GitRepo {
         Ok(revwalk.next().is_some())
     }
 
+    /// Get list of files changed on a branch relative to the default branch.
+    pub fn changed_files_on_branch(&self, _branch: &str) -> Result<Vec<String>> {
+        let main = self.default_branch()?;
+        let main_ref = format!("refs/heads/{main}");
+        let main_commit = self.repo.revparse_single(&main_ref)?.peel_to_commit()?;
+        let head_commit = self.repo.head()?.peel_to_commit()?;
+
+        let main_tree = main_commit.tree()?;
+        let head_tree = head_commit.tree()?;
+
+        let diff = self
+            .repo
+            .diff_tree_to_tree(Some(&main_tree), Some(&head_tree), None)?;
+
+        let mut files = Vec::new();
+        for delta in diff.deltas() {
+            if let Some(path) = delta.new_file().path() {
+                files.push(path.display().to_string());
+            }
+        }
+        Ok(files)
+    }
+
     /// Get a diff summary between the default branch and HEAD.
     pub fn diff_summary(&self) -> Result<String> {
         let main = self.default_branch()?;

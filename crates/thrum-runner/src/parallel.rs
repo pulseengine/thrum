@@ -841,6 +841,7 @@ pub mod pipeline {
     use thrum_core::repo::ReposConfig;
     use thrum_core::subsample::SubsampleConfig;
     use thrum_core::task::{CheckpointSummary, GateLevel, MAX_RETRIES, Task, TaskStatus};
+    use thrum_core::traceability::{TraceArtifact, TraceRecord};
     use thrum_db::checkpoint_store::CheckpointStore;
     use thrum_db::gate_store::GateStore;
     use thrum_db::session_store::SessionStore;
@@ -974,6 +975,44 @@ pub mod pipeline {
         );
     }
 
+    /// Insert a trace record into the database, logging any errors without failing.
+    ///
+    /// Returns the requirement_id used for the record (either from the task or a
+    /// generated fallback), which callers can reuse for subsequent trace records.
+    fn emit_trace(db: &redb::Database, task: &Task, artifact: TraceArtifact) -> String {
+        let requirement_id = task
+            .requirement_id
+            .clone()
+            .unwrap_or_else(|| format!("TASK-{:04}", task.id.0));
+
+        let record = TraceRecord {
+            id: 0, // auto-assigned by TraceStore
+            task_id: task.id.0,
+            requirement_id: requirement_id.clone(),
+            artifact,
+            created_at: Utc::now(),
+        };
+
+        let trace_store = thrum_db::trace_store::TraceStore::new(db);
+        match trace_store.insert(record) {
+            Ok(r) => {
+                tracing::debug!(
+                    task_id = %task.id,
+                    trace_id = r.id,
+                    "trace record created"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %e,
+                    "failed to create trace record (non-fatal)"
+                );
+            }
+        }
+        requirement_id
+    }
+
     /// Full pipeline: Pending/Claimed → Implement → Gate1 → Review → Gate2 → AwaitingApproval.
     ///
     /// When `roles` is provided, backend selection uses role→backend resolution
@@ -1085,6 +1124,27 @@ pub mod pipeline {
         task.updated_at = Utc::now();
         task_store.update(&task)?;
         emit_state_change(event_bus, &task, &prev_status, "implementing");
+
+        // --- Trace: Requirement record ---
+        if task.requirement_id.is_some() {
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Requirement {
+                    title: task.title.clone(),
+                    description: task.description.clone(),
+                },
+            );
+        }
+
+        // --- Trace: Design record (task description serves as design rationale) ---
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Design {
+                rationale: task.description.clone(),
+            },
+        );
 
         let git = GitRepo::open(&repo_config.path)?;
         git.create_branch(&branch)?;
@@ -1395,6 +1455,25 @@ pub mod pipeline {
             return Ok(());
         }
 
+        // --- Trace: Implementation record ---
+        {
+            let commit_sha = GitRepo::open(&repo_config.path)
+                .and_then(|g| g.head_sha())
+                .ok();
+            let files_changed = GitRepo::open(&repo_config.path)
+                .and_then(|g| g.changed_files_on_branch(&branch))
+                .unwrap_or_default();
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Implementation {
+                    branch: branch.clone(),
+                    commit_sha,
+                    files_changed,
+                },
+            );
+        }
+
         // --- Gate 1: Quality ---
         let checkpoint_store = CheckpointStore::new(task_store.db());
         tracing::info!("running Gate 1: Quality");
@@ -1410,6 +1489,17 @@ pub mod pipeline {
             passed: gate1.passed,
             duration_secs: gate1.duration_secs,
         });
+
+        // --- Trace: Gate 1 Test record ---
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Test {
+                gate_level: "Quality".to_string(),
+                passed: gate1.passed,
+                report_json: serde_json::to_string(&gate1).unwrap_or_default(),
+            },
+        );
 
         if !gate1.passed {
             emit_state_change(event_bus, &task, "implementing", "gate1_failed");
@@ -1545,6 +1635,17 @@ pub mod pipeline {
         )
         .await;
 
+        // --- Trace: Review record ---
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Review {
+                reviewer: reviewer.name().to_string(),
+                approved: true, // passed Gate 1 review
+                comments: review_result.content.clone(),
+            },
+        );
+
         emit_state_change(event_bus, &task, "implementing", "reviewing");
         task.status = TaskStatus::Reviewing {
             reviewer_output: review_result.content.clone(),
@@ -1588,6 +1689,37 @@ pub mod pipeline {
             passed: gate2.passed,
             duration_secs: gate2.duration_secs,
         });
+
+        // --- Trace: Gate 2 Test record ---
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Test {
+                gate_level: "Proof".to_string(),
+                passed: gate2.passed,
+                report_json: serde_json::to_string(&gate2).unwrap_or_default(),
+            },
+        );
+
+        // --- Trace: Proof records for Z3/Rocq checks ---
+        for check in &gate2.checks {
+            let prover = if check.name.contains("z3") {
+                "z3"
+            } else if check.name.contains("rocq") || check.name.contains("coq") {
+                "rocq"
+            } else {
+                continue;
+            };
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Proof {
+                    prover: prover.to_string(),
+                    passed: check.passed,
+                    report_json: serde_json::to_string(check).unwrap_or_default(),
+                },
+            );
+        }
 
         if !gate2.passed {
             emit_state_change(event_bus, &task, "reviewing", "gate2_failed");
@@ -1796,6 +1928,17 @@ pub mod pipeline {
             passed: gate3.passed,
             duration_secs: gate3.duration_secs,
         });
+
+        // --- Trace: Gate 3 Test record ---
+        emit_trace(
+            task_store.db(),
+            &task,
+            TraceArtifact::Test {
+                gate_level: "Integration".to_string(),
+                passed: gate3.passed,
+                report_json: serde_json::to_string(&gate3).unwrap_or_default(),
+            },
+        );
 
         if !gate3.passed {
             emit_state_change(event_bus, &task, "integrating", "gate3_failed");

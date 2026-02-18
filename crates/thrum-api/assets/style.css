@@ -1105,3 +1105,88 @@ header .version {
     background: var(--border);
     border-radius: 3px;
 }
+
+/* V-Model Traceability */
+.vmodel-container {
+    padding: 8px 0;
+}
+
+.vmodel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+}
+
+.vmodel-header h4 {
+    font-size: 13px;
+    color: var(--text);
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+}
+
+.vmodel-legend {
+    display: flex;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.vmodel-legend-item.vmodel-done { color: var(--green); }
+.vmodel-legend-item.vmodel-pass { color: var(--green); }
+.vmodel-legend-item.vmodel-fail { color: var(--red); }
+.vmodel-legend-item.vmodel-pending { color: var(--text-muted); }
+
+.vmodel-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+.vmodel-row:last-child {
+    border-bottom: none;
+}
+
+.vmodel-req-id {
+    font-family: monospace;
+    font-size: 12px;
+    color: var(--accent);
+    min-width: 140px;
+    flex-shrink: 0;
+}
+
+.vmodel-chain {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+.vmodel-step {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 3px;
+    background: var(--surface-raised);
+    white-space: nowrap;
+}
+
+.vmodel-step.done {
+    color: var(--green);
+    background: rgba(74, 222, 128, 0.1);
+}
+
+.vmodel-step.failed {
+    color: var(--red);
+    background: rgba(248, 113, 113, 0.1);
+}
+
+.vmodel-step.pending {
+    color: var(--text-muted);
+}
+
+.vmodel-arrow {
+    color: var(--text-muted);
+    font-size: 10px;
+}

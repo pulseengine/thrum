@@ -121,6 +121,9 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/tasks/{id}/approve", post(approve_task))
         .route("/api/v1/tasks/{id}/reject", post(reject_task))
         .route("/api/v1/traces", get(list_traces))
+        .route("/api/v1/traces/records", get(list_trace_records))
+        .route("/api/v1/traces/matrix", get(trace_matrix))
+        .route("/api/v1/traces/needs.json", get(trace_needs_json))
         .route("/api/v1/sync", post(trigger_sync))
         // SSE event stream
         .route("/api/v1/events/stream", get(sse::event_stream))
@@ -524,6 +527,62 @@ async fn list_traces(
         "count": json_events.len(),
         "events": json_events,
     })))
+}
+
+// ─── Traceability Records ────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct TraceRecordsQuery {
+    task_id: Option<i64>,
+    requirement_id: Option<String>,
+}
+
+/// GET /api/v1/traces/records — list traceability records filtered by task or requirement.
+async fn list_trace_records(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<TraceRecordsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let db = state.db();
+    let store = thrum_db::trace_store::TraceStore::new(db);
+    let records = store.list_all(query.task_id, query.requirement_id.as_deref())?;
+
+    Ok(Json(serde_json::json!({
+        "count": records.len(),
+        "records": records,
+    })))
+}
+
+/// GET /api/v1/traces/matrix — build and return a TraceabilityMatrix.
+async fn trace_matrix(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<TraceRecordsQuery>,
+) -> Result<Json<thrum_core::traceability::TraceabilityMatrix>, AppError> {
+    let db = state.db();
+    let store = thrum_db::trace_store::TraceStore::new(db);
+    let records = store.list_all(query.task_id, query.requirement_id.as_deref())?;
+    let matrix = thrum_core::traceability::TraceabilityMatrix::from_records(&records);
+    Ok(Json(matrix))
+}
+
+/// GET /api/v1/traces/needs.json — export trace records as sphinx-needs format.
+async fn trace_needs_json(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<TraceRecordsQuery>,
+) -> Result<Json<thrum_core::sphinx_needs::NeedsJson>, AppError> {
+    let db = state.db();
+    let store = thrum_db::trace_store::TraceStore::new(db);
+    let records = store.list_all(query.task_id, query.requirement_id.as_deref())?;
+
+    let mut needs_json =
+        thrum_core::sphinx_needs::NeedsJson::new("thrum", env!("CARGO_PKG_VERSION"));
+    for record in &records {
+        let needs = thrum_core::sphinx_needs::trace_record_to_needs(record);
+        for need in needs {
+            needs_json.add(need);
+        }
+    }
+
+    Ok(Json(needs_json))
 }
 
 // ─── Sync ─────────────────────────────────────────────────────────────
@@ -1473,5 +1532,265 @@ mod tests {
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("Remote Sync"));
         assert!(html.contains("sync-controls"));
+    }
+
+    #[tokio::test]
+    async fn trace_records_endpoint_empty() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces/records")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn trace_records_endpoint_with_data() {
+        let (state, _dir) = test_state();
+
+        // Insert a trace record directly
+        {
+            use thrum_core::traceability::{TraceArtifact, TraceRecord};
+            let store = thrum_db::trace_store::TraceStore::new(state.db());
+            let record = TraceRecord {
+                id: 0,
+                task_id: 1,
+                requirement_id: "REQ-001".into(),
+                artifact: TraceArtifact::Requirement {
+                    title: "Test req".into(),
+                    description: "Test desc".into(),
+                },
+                created_at: chrono::Utc::now(),
+            };
+            store.insert(record).unwrap();
+        }
+
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces/records?task_id=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn trace_matrix_endpoint() {
+        let (state, _dir) = test_state();
+
+        // Insert some trace records
+        {
+            use thrum_core::traceability::{TraceArtifact, TraceRecord};
+            let store = thrum_db::trace_store::TraceStore::new(state.db());
+            store
+                .insert(TraceRecord {
+                    id: 0,
+                    task_id: 1,
+                    requirement_id: "REQ-001".into(),
+                    artifact: TraceArtifact::Test {
+                        gate_level: "Quality".into(),
+                        passed: true,
+                        report_json: "{}".into(),
+                    },
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces/matrix")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(json["entries"][0]["requirement_id"], "REQ-001");
+        assert_eq!(json["entries"][0]["test_status"], true);
+    }
+
+    #[tokio::test]
+    async fn trace_needs_json_endpoint() {
+        let (state, _dir) = test_state();
+
+        {
+            use thrum_core::traceability::{TraceArtifact, TraceRecord};
+            let store = thrum_db::trace_store::TraceStore::new(state.db());
+            store
+                .insert(TraceRecord {
+                    id: 0,
+                    task_id: 1,
+                    requirement_id: "REQ-LOOM-001".into(),
+                    artifact: TraceArtifact::Requirement {
+                        title: "Add popcnt".into(),
+                        description: "Support popcount".into(),
+                    },
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces/needs.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["project"], "thrum");
+        assert!(
+            json["needs"]
+                .as_object()
+                .unwrap()
+                .contains_key("REQ_LOOM_001")
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_traceability_section() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Traceability"));
+        assert!(html.contains("partials/traceability"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_traceability_partial_empty() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/partials/traceability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("No traceability records yet"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_traceability_partial_with_records() {
+        let (state, _dir) = test_state();
+
+        // Insert a trace record
+        {
+            use thrum_core::traceability::{TraceArtifact, TraceRecord};
+            let store = thrum_db::trace_store::TraceStore::new(state.db());
+            store
+                .insert(TraceRecord {
+                    id: 0,
+                    task_id: 1,
+                    requirement_id: "REQ-001".into(),
+                    artifact: TraceArtifact::Requirement {
+                        title: "Test req".into(),
+                        description: "Test desc".into(),
+                    },
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+            store
+                .insert(TraceRecord {
+                    id: 0,
+                    task_id: 1,
+                    requirement_id: "REQ-001".into(),
+                    artifact: TraceArtifact::Test {
+                        gate_level: "Quality".into(),
+                        passed: true,
+                        report_json: "{}".into(),
+                    },
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/partials/traceability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("V-Model Traceability Chain"));
+        assert!(html.contains("REQ-001"));
+        assert!(html.contains("vmodel-step"));
     }
 }
