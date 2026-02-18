@@ -119,37 +119,71 @@ impl AiBackend for ClaudeCliBackend {
 
 /// Parse Claude CLI JSON output, extracting both the result text and session ID.
 ///
-/// Claude Code's `--output-format json` returns a JSON object with:
-/// - `result`: the text output from the agent
-/// - `session_id`: a unique identifier for the session (used for `--resume`)
+/// Claude Code's `--output-format json` can return either:
+/// - A single JSON object with `result` and `session_id` fields
+/// - A JSON array of events, where the last element with `type: "result"` contains
+///   the `result` text and `session_id`
 fn parse_claude_output(output: &SubprocessOutput) -> (String, Option<String>) {
     if output.timed_out {
         // On timeout, still try to extract session_id from any partial output
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&output.stdout) {
-            let session_id = json
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            return (String::new(), session_id);
+        if let Some((_, sid)) = try_parse_json(&output.stdout) {
+            return (String::new(), sid);
         }
         return (String::new(), None);
     }
 
     // Try JSON parse, fall back to raw stdout
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&output.stdout) {
-        let content = json
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&output.stdout)
-            .to_string();
-        let session_id = json
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        (content, session_id)
+    if let Some((content, session_id)) = try_parse_json(&output.stdout) {
+        let text = content.unwrap_or_else(|| output.stdout.clone());
+        (text, session_id)
     } else {
         (output.stdout.clone(), None)
     }
+}
+
+/// Try to extract result text and session_id from Claude CLI JSON output.
+/// Handles both single-object and array-of-events formats.
+fn try_parse_json(stdout: &str) -> Option<(Option<String>, Option<String>)> {
+    let json: serde_json::Value = serde_json::from_str(stdout).ok()?;
+
+    // If it's an array, find the "result" event (typically the last element)
+    if let Some(arr) = json.as_array() {
+        let result_event = arr
+            .iter()
+            .rev()
+            .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"));
+        if let Some(event) = result_event {
+            let content = event
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let session_id = event
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            return Some((content, session_id));
+        }
+        // Array but no result event — try init event for session_id
+        let init_event = arr
+            .iter()
+            .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("system"));
+        let session_id = init_event
+            .and_then(|v| v.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        return Some((None, session_id));
+    }
+
+    // Single object format
+    let content = json
+        .get("result")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let session_id = json
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Some((content, session_id))
 }
 
 /// Load an agent system prompt from a markdown file, optionally embedding
@@ -242,6 +276,34 @@ mod tests {
         let (content, session_id) = parse_claude_output(&output);
         assert_eq!(content, "raw text output");
         assert!(session_id.is_none());
+    }
+
+    #[test]
+    fn parse_json_array_format() {
+        // Claude CLI --output-format json can return a JSON array of events
+        let output = SubprocessOutput {
+            stdout: r#"[{"type":"system","subtype":"init","session_id":"ses-arr"},{"type":"assistant","message":{"content":[{"type":"text","text":"review text"}]}},{"type":"result","subtype":"success","result":"Code looks good.","session_id":"ses-arr"}]"#.into(),
+            stderr: String::new(),
+            exit_code: 0,
+            timed_out: false,
+        };
+        let (content, session_id) = parse_claude_output(&output);
+        assert_eq!(content, "Code looks good.");
+        assert_eq!(session_id.as_deref(), Some("ses-arr"));
+    }
+
+    #[test]
+    fn parse_json_array_timeout() {
+        // On timeout with array format, extract session_id but no content
+        let output = SubprocessOutput {
+            stdout: r#"[{"type":"system","subtype":"init","session_id":"ses-timeout-arr"}]"#.into(),
+            stderr: "timed out".into(),
+            exit_code: -1,
+            timed_out: true,
+        };
+        let (content, session_id) = parse_claude_output(&output);
+        assert!(content.is_empty());
+        assert_eq!(session_id.as_deref(), Some("ses-timeout-arr"));
     }
 
     #[test]

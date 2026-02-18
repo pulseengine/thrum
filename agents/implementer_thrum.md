@@ -26,7 +26,8 @@ every instruction precisely.
 7. Run `cargo test --workspace` to verify all tests pass
 8. **Commit your work**: `git add -A && git commit -m "descriptive message"`
    - You MUST commit before finishing. Uncommitted work is lost.
-   - Use `--no-verify` if pre-commit hooks are not available in your environment.
+   - A pre-commit hook will run cargo fmt and clippy. If it fails, fix the issues and try again.
+   - Do NOT use `--no-verify` — the hook exists to catch problems early.
 
 ## Working Directory
 

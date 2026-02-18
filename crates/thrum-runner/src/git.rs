@@ -129,6 +129,43 @@ impl GitRepo {
         ))
     }
 
+    /// Get a diff summary between the default branch and a named branch.
+    ///
+    /// Unlike `diff_summary()` (which compares main vs HEAD), this compares
+    /// main vs a specific branch — essential when the git repo is opened
+    /// on the main worktree but we want stats for a task branch.
+    pub fn diff_summary_for_branch(&self, branch: &str) -> Result<String> {
+        let main = self.default_branch()?;
+        let main_ref = format!("refs/heads/{main}");
+        let branch_ref = format!("refs/heads/{branch}");
+
+        let main_commit = self
+            .repo
+            .revparse_single(&main_ref)?
+            .peel_to_commit()
+            .context(format!("failed to resolve default branch '{main}'"))?;
+        let branch_commit = self
+            .repo
+            .revparse_single(&branch_ref)?
+            .peel_to_commit()
+            .context(format!("failed to resolve branch '{branch}'"))?;
+
+        let main_tree = main_commit.tree()?;
+        let branch_tree = branch_commit.tree()?;
+
+        let diff = self
+            .repo
+            .diff_tree_to_tree(Some(&main_tree), Some(&branch_tree), None)?;
+
+        let stats = diff.stats()?;
+        Ok(format!(
+            "{} files changed, {} insertions(+), {} deletions(-)",
+            stats.files_changed(),
+            stats.insertions(),
+            stats.deletions()
+        ))
+    }
+
     /// Get the full unified diff (patch) between the default branch and a named branch.
     ///
     /// Returns the diff as plain text in unified diff format, suitable for

@@ -1121,8 +1121,10 @@ pub mod pipeline {
              Do NOT navigate to any other directory or absolute path. \
              Stay in your current working directory for all operations.\
              \n\nCRITICAL: Before you finish, you MUST commit your work with \
-             `git add -A && git commit --no-verify -m \"your message\"`. \
-             If you do not commit, ALL your work will be lost."
+             `git add -A && git commit -m \"your message\"`. \
+             If you do not commit, ALL your work will be lost. \
+             A pre-commit hook runs cargo fmt and clippy — if the commit is \
+             rejected, fix the issues and commit again. Do NOT use --no-verify."
         } else {
             ""
         };
@@ -1523,9 +1525,11 @@ pub mod pipeline {
             .await
             .unwrap_or_default();
 
-        let diff = git.diff_summary().unwrap_or_default();
+        let diff_patch = git.diff_patch_for_branch(&branch).unwrap_or_default();
+        let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
         let review_request = AiRequest::new(format!(
-            "Review this change for correctness, proof obligations, and style:\n\n{diff}"
+            "Review this change for correctness, proof obligations, and style:\n\n\
+             **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
         ))
         .with_system(reviewer_system);
 
@@ -1678,7 +1682,7 @@ pub mod pipeline {
 
         // --- Await Human Approval ---
         let summary = CheckpointSummary {
-            diff_summary: diff,
+            diff_summary: diff_stats,
             reviewer_output: review_result.content,
             gate1_report: gate1,
             gate2_report: Some(gate2),
@@ -2206,9 +2210,11 @@ pub mod pipeline {
                 .await
                 .unwrap_or_default();
 
-            let diff = git.diff_summary().unwrap_or_default();
+            let diff_patch = git.diff_patch_for_branch(&branch).unwrap_or_default();
+            let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
             let review_request = AiRequest::new(format!(
-                "Review this change for correctness, proof obligations, and style:\n\n{diff}"
+                "Review this change for correctness, proof obligations, and style:\n\n\
+                 **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
             ))
             .with_system(reviewer_system);
 
@@ -2285,9 +2291,9 @@ pub mod pipeline {
         };
 
         // --- AwaitingApproval ---
-        let diff = git.diff_summary().unwrap_or_default();
+        let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
         let summary = CheckpointSummary {
-            diff_summary: diff,
+            diff_summary: diff_stats,
             reviewer_output,
             gate1_report,
             gate2_report,

@@ -104,6 +104,11 @@ impl Worktree {
             "created git worktree"
         );
 
+        // Install a pre-commit hook that runs cargo fmt + clippy.
+        // This catches formatting and lint errors at commit time instead of
+        // wasting a full gate cycle to discover them.
+        install_precommit_hook(&worktree_path);
+
         Ok(Self {
             path: worktree_path,
             repo_path: repo_path.to_path_buf(),
@@ -129,6 +134,73 @@ impl Worktree {
         }
 
         Ok(())
+    }
+}
+
+/// Install a pre-commit hook in a worktree that runs cargo fmt --check and clippy.
+///
+/// In worktrees, hooks live in the worktree's gitdir (found via the `.git` file),
+/// NOT in `.git/hooks/`. This ensures agents get immediate feedback on fmt/clippy
+/// failures at commit time rather than discovering them after a full gate cycle.
+fn install_precommit_hook(worktree_path: &Path) {
+    let hook_script = r#"#!/bin/sh
+# Pre-commit hook installed by thrum — catches fmt/clippy before gate checks.
+# Runs cargo fmt --check and cargo clippy to fail fast on obvious issues.
+
+# cargo fmt --check
+if ! cargo fmt -- --check >/dev/null 2>&1; then
+    echo "pre-commit: cargo fmt --check failed. Run 'cargo fmt' to fix." >&2
+    exit 1
+fi
+
+# cargo clippy
+if ! cargo clippy --workspace --tests -- -D warnings 2>/dev/null; then
+    echo "pre-commit: cargo clippy failed. Fix warnings before committing." >&2
+    exit 1
+fi
+"#;
+
+    // In a worktree, `.git` is a file containing `gitdir: /path/to/.git/worktrees/<name>`.
+    // Hooks go in that gitdir's `hooks/` subdirectory.
+    let git_file = worktree_path.join(".git");
+    let hooks_dir = if git_file.is_file() {
+        std::fs::read_to_string(&git_file).ok().and_then(|content| {
+            content
+                .strip_prefix("gitdir: ")
+                .map(|p| PathBuf::from(p.trim()).join("hooks"))
+        })
+    } else if git_file.is_dir() {
+        Some(git_file.join("hooks"))
+    } else {
+        None
+    };
+
+    if let Some(hooks_dir) = hooks_dir {
+        if let Err(e) = std::fs::create_dir_all(&hooks_dir) {
+            tracing::warn!(error = %e, "failed to create hooks dir for pre-commit hook");
+            return;
+        }
+        let hook_path = hooks_dir.join("pre-commit");
+        match std::fs::write(&hook_path, hook_script) {
+            Ok(()) => {
+                // Make executable
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &hook_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+                tracing::info!(
+                    hook = %hook_path.display(),
+                    "installed pre-commit hook (fmt + clippy)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to write pre-commit hook");
+            }
+        }
     }
 }
 
