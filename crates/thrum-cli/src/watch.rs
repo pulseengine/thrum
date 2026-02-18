@@ -370,6 +370,52 @@ impl WatchApp {
                 self.engine_log
                     .push(format!("[CI] {task_id} escalated to human review"));
             }
+
+            // -- Remote sync events --
+            EventKind::SyncStarted { repo, trigger } => {
+                self.engine_log
+                    .push(format!("[SYNC] {repo}: sync started ({trigger})"));
+            }
+            EventKind::SyncCompleted {
+                repo,
+                branches_rebased,
+                branches_conflicted,
+                ..
+            } => {
+                self.engine_log.push(format!(
+                    "[SYNC] {repo}: completed (rebased={branches_rebased}, conflicts={branches_conflicted})"
+                ));
+            }
+            EventKind::BranchRebased {
+                repo,
+                branch,
+                success,
+                had_conflicts,
+                ..
+            } => {
+                let status = if *success {
+                    "OK"
+                } else if *had_conflicts {
+                    "CONFLICT"
+                } else {
+                    "FAIL"
+                };
+                self.engine_log
+                    .push(format!("[SYNC] {repo}: rebased {branch} -> {status}"));
+            }
+            EventKind::RebaseAgentDispatched { repo, branch, .. } => {
+                self.engine_log.push(format!(
+                    "[SYNC] {repo}: rebase agent dispatched for {branch}"
+                ));
+            }
+            EventKind::SyncFailed {
+                repo,
+                error,
+                trigger,
+            } => {
+                self.engine_log
+                    .push(format!("[SYNC] {repo}: FAILED ({trigger}): {error}"));
+            }
         }
     }
 

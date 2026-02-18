@@ -1048,6 +1048,49 @@ header .version {
     50% { opacity: 1; }
 }
 
+/* ── Sync Controls ────────────────────────── */
+
+.sync-controls {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 12px;
+}
+
+.sync-input {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-family: inherit;
+    font-size: 13px;
+    flex: 1;
+    max-width: 300px;
+}
+
+.sync-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.btn-sync {
+    padding: 8px 18px;
+    border: 1px solid var(--cyan);
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    cursor: pointer;
+    background: transparent;
+    color: var(--cyan);
+    transition: all 0.15s;
+}
+
+.btn-sync:hover {
+    background: var(--cyan);
+    color: var(--bg);
+}
+
 /* ── Scrollbar ─────────────────────────────── */
 
 ::-webkit-scrollbar {

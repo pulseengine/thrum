@@ -121,6 +121,7 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/tasks/{id}/approve", post(approve_task))
         .route("/api/v1/tasks/{id}/reject", post(reject_task))
         .route("/api/v1/traces", get(list_traces))
+        .route("/api/v1/sync", post(trigger_sync))
         // SSE event stream
         .route("/api/v1/events/stream", get(sse::event_stream))
         // A2A protocol endpoints
@@ -510,6 +511,61 @@ async fn list_traces(
         "count": json_events.len(),
         "events": json_events,
     })))
+}
+
+// ─── Sync ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    repo: String,
+}
+
+#[derive(Serialize)]
+struct SyncResponse {
+    success: bool,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branches_rebased: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branches_conflicted: Option<u32>,
+}
+
+async fn trigger_sync(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<SyncRequest>,
+) -> Result<Json<SyncResponse>, AppError> {
+    let repo_name = RepoName::new(&req.repo);
+
+    let repos_config = state.repos_config()?;
+    let repo_config = repos_config
+        .get(&repo_name)
+        .ok_or_else(|| AppError::not_found(format!("repo '{}' not found in config", req.repo)))?;
+
+    let db = state.db();
+    let task_store = TaskStore::new(db);
+
+    match thrum_runner::sync::trigger_manual_sync(
+        &repo_config.path,
+        &repo_name,
+        &task_store,
+        &state.event_bus,
+    ) {
+        Ok(record) => Ok(Json(SyncResponse {
+            success: true,
+            message: format!(
+                "Sync completed: {} branches rebased, {} conflicts",
+                record.branches_rebased, record.branches_conflicted
+            ),
+            branches_rebased: Some(record.branches_rebased),
+            branches_conflicted: Some(record.branches_conflicted),
+        })),
+        Err(e) => Ok(Json(SyncResponse {
+            success: false,
+            message: format!("Sync failed: {e}"),
+            branches_rebased: None,
+            branches_conflicted: None,
+        })),
+    }
 }
 
 #[cfg(test)]
@@ -1358,5 +1414,51 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let ct = response.headers().get("content-type").unwrap();
         assert_eq!(ct, "text/css; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn sync_endpoint_returns_error_for_unknown_repo() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let body = serde_json::json!({ "repo": "nonexistent" });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Config not set, so it should fail
+        assert_ne!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dashboard_includes_sync_section() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Remote Sync"));
+        assert!(html.contains("sync-controls"));
     }
 }

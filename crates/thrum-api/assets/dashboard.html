@@ -58,6 +58,16 @@
             </div>
         </div>
 
+        <!-- Remote Sync Controls -->
+        <div class="section">
+            <h2>Remote Sync</h2>
+            <div class="sync-controls">
+                <input type="text" id="sync-repo" class="sync-input" placeholder="repo name (e.g. loom)">
+                <button class="btn btn-sync" onclick="triggerSync()">Sync Now</button>
+            </div>
+            <div id="sync-log" class="event-log"></div>
+        </div>
+
         <!-- Memory Entries — polls every 30s, morph preserves form inputs -->
         <div class="section">
             <h2>Memory</h2>
@@ -273,6 +283,30 @@
                         d.level === 'Warn' ? 'warn' : 'info';
             appendLog(level, d.message);
         }
+        // Sync events
+        else if (kind.SyncStarted) {
+            var d = kind.SyncStarted;
+            appendSyncLog('info', 'Sync started for ' + d.repo);
+        }
+        else if (kind.SyncCompleted) {
+            var d = kind.SyncCompleted;
+            appendSyncLog('info', 'Sync completed for ' + d.repo +
+                ': ' + d.branches_rebased + ' rebased, ' + d.branches_conflicted + ' conflicts');
+        }
+        else if (kind.BranchRebased) {
+            var d = kind.BranchRebased;
+            var status = d.success ? 'OK' : (d.had_conflicts ? 'CONFLICT' : 'FAIL');
+            appendSyncLog(d.success ? 'info' : 'warn',
+                d.repo + ': rebase ' + d.branch + ' -> ' + status);
+        }
+        else if (kind.RebaseAgentDispatched) {
+            var d = kind.RebaseAgentDispatched;
+            appendSyncLog('warn', d.repo + ': rebase agent dispatched for ' + d.branch);
+        }
+        else if (kind.SyncFailed) {
+            var d = kind.SyncFailed;
+            appendSyncLog('error', 'Sync failed for ' + d.repo + ': ' + d.error);
+        }
     }
 
     // ── Agent State ─────────────────────────────────────────────
@@ -449,6 +483,61 @@
     // ── Helpers ─────────────────────────────────────────────────
     function cssId(s) {
         return String(s).replace(/[^a-zA-Z0-9-]/g, '_');
+    }
+
+    // ── Sync Controls ───────────────────────────────────────────
+    function triggerSync() {
+        var repo = document.getElementById('sync-repo').value.trim();
+        if (!repo) {
+            appendSyncLog('error', 'Please enter a repo name');
+            return;
+        }
+        appendSyncLog('info', 'Triggering sync for ' + repo + '...');
+        fetch('/api/v1/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ repo: repo })
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (data.success) {
+                appendSyncLog('info', data.message);
+            } else {
+                appendSyncLog('error', data.message);
+            }
+        })
+        .catch(function(err) {
+            appendSyncLog('error', 'Request failed: ' + err.message);
+        });
+    }
+
+    function appendSyncLog(level, message) {
+        var log = document.getElementById('sync-log');
+        var now = new Date().toLocaleTimeString('en-GB', { hour12: false });
+
+        var entry = document.createElement('div');
+        entry.className = 'log-entry';
+
+        var timeSpan = document.createElement('span');
+        timeSpan.className = 'log-time';
+        timeSpan.textContent = now;
+        entry.appendChild(timeSpan);
+
+        var levelSpan = document.createElement('span');
+        levelSpan.className = 'log-level ' + level;
+        levelSpan.textContent = level;
+        entry.appendChild(levelSpan);
+
+        var msgSpan = document.createElement('span');
+        msgSpan.className = 'log-message';
+        msgSpan.textContent = message;
+        entry.appendChild(msgSpan);
+
+        log.appendChild(entry);
+        while (log.children.length > 100) {
+            log.removeChild(log.firstChild);
+        }
+        log.scrollTop = log.scrollHeight;
     }
 
     function stageToClass(stage) {

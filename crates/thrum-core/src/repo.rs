@@ -1,3 +1,4 @@
+use crate::sync::SyncConfig;
 use crate::task::{AsilLevel, RepoName};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -45,6 +46,9 @@ pub struct CIConfig {
     /// Merge strategy: "squash", "merge", "rebase" (default: "squash").
     #[serde(default = "default_merge_strategy")]
     pub merge_strategy: String,
+    /// Remote sync configuration.
+    #[serde(default)]
+    pub sync: SyncConfig,
 }
 
 fn default_ci_enabled() -> bool {
@@ -75,6 +79,7 @@ impl Default for CIConfig {
             max_ci_retries: default_max_ci_retries(),
             auto_merge: default_auto_merge(),
             merge_strategy: default_merge_strategy(),
+            sync: SyncConfig::default(),
         }
     }
 }
@@ -130,6 +135,15 @@ mod tests {
             safety_target: None,
             ci: None,
         }
+    }
+
+    #[test]
+    fn ci_config_includes_sync_defaults() {
+        let ci = CIConfig::default();
+        assert!(ci.sync.enabled);
+        assert!(ci.sync.auto_rebase);
+        assert!(ci.sync.dispatch_rebase_agent);
+        assert_eq!(ci.sync.sync_strategy, crate::sync::SyncStrategy::Eager);
     }
 
     #[test]

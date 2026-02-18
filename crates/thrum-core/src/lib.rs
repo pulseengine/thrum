@@ -16,6 +16,7 @@ pub mod session_export;
 pub mod spec;
 pub mod sphinx_needs;
 pub mod subsample;
+pub mod sync;
 pub mod task;
 pub mod telemetry;
 pub mod traceability;

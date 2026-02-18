@@ -9,6 +9,7 @@
 use crate::agent::AgentId;
 use crate::checkpoint::CompletedPhase;
 use crate::coordination::{ConflictPolicy, FileConflict};
+use crate::sync::SyncTrigger;
 use crate::task::{GateLevel, RepoName, TaskId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,45 @@ pub enum EventKind {
         pr_number: u64,
         attempts: u32,
         failure_summary: String,
+    },
+
+    // -- Remote sync events --
+    /// Remote sync started for a repository.
+    SyncStarted {
+        repo: RepoName,
+        trigger: SyncTrigger,
+    },
+
+    /// Remote sync completed successfully.
+    SyncCompleted {
+        repo: RepoName,
+        remote_sha: String,
+        branches_rebased: u32,
+        branches_conflicted: u32,
+        trigger: SyncTrigger,
+    },
+
+    /// A branch was rebased onto updated main.
+    BranchRebased {
+        repo: RepoName,
+        branch: String,
+        task_id: Option<TaskId>,
+        success: bool,
+        had_conflicts: bool,
+    },
+
+    /// A rebase agent was dispatched to resolve conflicts.
+    RebaseAgentDispatched {
+        repo: RepoName,
+        branch: String,
+        task_id: Option<TaskId>,
+    },
+
+    /// Remote sync failed.
+    SyncFailed {
+        repo: RepoName,
+        error: String,
+        trigger: SyncTrigger,
     },
 }
 
@@ -458,6 +498,61 @@ impl std::fmt::Display for PipelineEvent {
                 f,
                 "[{ts}] {task_id}: CI ESCALATED for PR #{pr_number} after {attempts} attempts: {failure_summary}"
             ),
+
+            EventKind::SyncStarted { repo, trigger } => {
+                write!(f, "[{ts}] SYNC ({repo}): started ({trigger})")
+            }
+
+            EventKind::SyncCompleted {
+                repo,
+                remote_sha,
+                branches_rebased,
+                branches_conflicted,
+                trigger,
+            } => write!(
+                f,
+                "[{ts}] SYNC ({repo}): completed ({trigger}) sha={} rebased={branches_rebased} conflicts={branches_conflicted}",
+                &remote_sha[..7.min(remote_sha.len())]
+            ),
+
+            EventKind::BranchRebased {
+                repo,
+                branch,
+                success,
+                had_conflicts,
+                ..
+            } => {
+                let status = if *success {
+                    "OK"
+                } else if *had_conflicts {
+                    "CONFLICT"
+                } else {
+                    "FAIL"
+                };
+                write!(f, "[{ts}] SYNC ({repo}): rebase {branch} -> {status}")
+            }
+
+            EventKind::RebaseAgentDispatched {
+                repo,
+                branch,
+                task_id,
+                ..
+            } => {
+                let task_str = task_id
+                    .as_ref()
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "[{ts}] SYNC ({repo}): rebase agent dispatched for {branch}{task_str}"
+                )
+            }
+
+            EventKind::SyncFailed {
+                repo,
+                error,
+                trigger,
+            } => write!(f, "[{ts}] SYNC ({repo}): FAILED ({trigger}): {error}"),
         }
     }
 }
@@ -721,6 +816,103 @@ mod tests {
         assert!(s.contains("CI ESCALATED"));
         assert!(s.contains("PR #42"));
         assert!(s.contains("3 attempts"));
+    }
+
+    #[test]
+    fn sync_started_display() {
+        use crate::sync::SyncTrigger;
+        let event = PipelineEvent::new(EventKind::SyncStarted {
+            repo: RepoName::new("loom"),
+            trigger: SyncTrigger::PrMerge { pr_number: 42 },
+        });
+        let s = event.to_string();
+        assert!(s.contains("SYNC (loom)"));
+        assert!(s.contains("started"));
+        assert!(s.contains("pr-merge(#42)"));
+    }
+
+    #[test]
+    fn sync_completed_display() {
+        use crate::sync::SyncTrigger;
+        let event = PipelineEvent::new(EventKind::SyncCompleted {
+            repo: RepoName::new("loom"),
+            remote_sha: "abc1234567890".into(),
+            branches_rebased: 2,
+            branches_conflicted: 1,
+            trigger: SyncTrigger::Manual,
+        });
+        let s = event.to_string();
+        assert!(s.contains("SYNC (loom)"));
+        assert!(s.contains("completed"));
+        assert!(s.contains("abc1234"));
+        assert!(s.contains("rebased=2"));
+        assert!(s.contains("conflicts=1"));
+    }
+
+    #[test]
+    fn branch_rebased_display() {
+        let event = PipelineEvent::new(EventKind::BranchRebased {
+            repo: RepoName::new("loom"),
+            branch: "auto/TASK-0001/loom/feature".into(),
+            task_id: Some(TaskId(1)),
+            success: true,
+            had_conflicts: false,
+        });
+        let s = event.to_string();
+        assert!(s.contains("SYNC (loom)"));
+        assert!(s.contains("rebase"));
+        assert!(s.contains("OK"));
+    }
+
+    #[test]
+    fn branch_rebased_conflict_display() {
+        let event = PipelineEvent::new(EventKind::BranchRebased {
+            repo: RepoName::new("synth"),
+            branch: "auto/TASK-0002/synth/fix".into(),
+            task_id: Some(TaskId(2)),
+            success: false,
+            had_conflicts: true,
+        });
+        let s = event.to_string();
+        assert!(s.contains("CONFLICT"));
+    }
+
+    #[test]
+    fn rebase_agent_dispatched_display() {
+        let event = PipelineEvent::new(EventKind::RebaseAgentDispatched {
+            repo: RepoName::new("loom"),
+            branch: "auto/TASK-0003/loom/refactor".into(),
+            task_id: Some(TaskId(3)),
+        });
+        let s = event.to_string();
+        assert!(s.contains("rebase agent dispatched"));
+        assert!(s.contains("TASK-0003"));
+    }
+
+    #[test]
+    fn sync_failed_display() {
+        use crate::sync::SyncTrigger;
+        let event = PipelineEvent::new(EventKind::SyncFailed {
+            repo: RepoName::new("loom"),
+            error: "network timeout".into(),
+            trigger: SyncTrigger::Startup,
+        });
+        let s = event.to_string();
+        assert!(s.contains("FAILED"));
+        assert!(s.contains("network timeout"));
+        assert!(s.contains("startup"));
+    }
+
+    #[test]
+    fn sync_event_serialize_roundtrip() {
+        use crate::sync::SyncTrigger;
+        let event = PipelineEvent::new(EventKind::SyncStarted {
+            repo: RepoName::new("loom"),
+            trigger: SyncTrigger::Manual,
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        let parsed: PipelineEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed.kind, EventKind::SyncStarted { .. }));
     }
 
     #[test]
