@@ -234,6 +234,19 @@ pub fn build_registry_from_config(
     configs: &[thrum_core::role::BackendConfig],
     default_cwd: &std::path::Path,
 ) -> Result<BackendRegistry> {
+    build_registry_from_config_tracked(configs, default_cwd, None)
+}
+
+/// Build a backend registry from config with optional process tracking.
+///
+/// When a `ProcessTracker` is provided, it is attached to agent backends
+/// (specifically `ClaudeCliBackend`) so that spawned agent PIDs are tracked
+/// for graceful shutdown.
+pub fn build_registry_from_config_tracked(
+    configs: &[thrum_core::role::BackendConfig],
+    default_cwd: &std::path::Path,
+    process_tracker: Option<crate::shutdown::ProcessTracker>,
+) -> Result<BackendRegistry> {
     let mut registry = BackendRegistry::new();
 
     for cfg in configs {
@@ -253,6 +266,7 @@ pub fn build_registry_from_config(
                         crate::claude::ClaudeCliBackend::new(default_cwd.to_path_buf());
                     backend.timeout = timeout;
                     backend.skip_permissions = true; // Required for non-interactive automation
+                    backend.process_tracker = process_tracker.clone();
                     registry.register(Box::new(backend));
                 } else if let Some(ref command) = cfg.command {
                     let prompt_args = cfg

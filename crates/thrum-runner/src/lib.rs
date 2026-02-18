@@ -10,6 +10,7 @@ pub mod openai_compat;
 pub mod parallel;
 pub mod sandbox;
 pub mod session_export;
+pub mod shutdown;
 pub mod subprocess;
 pub mod sync;
 pub mod watcher;

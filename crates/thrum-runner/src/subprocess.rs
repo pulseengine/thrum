@@ -1,4 +1,5 @@
 use crate::event_bus::EventBus;
+use crate::shutdown::ProcessTracker;
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::Duration;
@@ -36,6 +37,21 @@ pub async fn run_cmd_with_sandbox(
     timeout: Duration,
     sandbox_profile: Option<&Path>,
 ) -> Result<SubprocessOutput> {
+    run_cmd_with_sandbox_tracked(cmd, cwd, timeout, sandbox_profile, None).await
+}
+
+/// Run a shell command with optional sandbox and process tracking.
+///
+/// When a `ProcessTracker` is provided, the child PID is registered before
+/// waiting and unregistered after the process exits. This enables the shutdown
+/// coordinator to send SIGTERM/SIGKILL to long-running agent processes.
+pub async fn run_cmd_with_sandbox_tracked(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    sandbox_profile: Option<&Path>,
+    tracker: Option<&ProcessTracker>,
+) -> Result<SubprocessOutput> {
     tracing::debug!(
         cmd,
         ?cwd,
@@ -70,7 +86,13 @@ pub async fn run_cmd_with_sandbox(
             .context(format!("failed to spawn: {cmd}"))?
     };
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    // Register the child PID with the process tracker for shutdown coordination.
+    let pid = child.id();
+    if let (Some(tracker), Some(pid)) = (tracker, pid) {
+        tracker.register(pid).await;
+    }
+
+    let result = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
             let result = SubprocessOutput {
                 stdout: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -95,7 +117,14 @@ pub async fn run_cmd_with_sandbox(
                 timed_out: true,
             })
         }
+    };
+
+    // Unregister the PID — process has exited (or timed out).
+    if let (Some(tracker), Some(pid)) = (tracker, pid) {
+        tracker.unregister(pid).await;
     }
+
+    result
 }
 
 /// Callback for streaming subprocess output lines.
@@ -119,6 +148,21 @@ pub async fn run_cmd_streaming(
     event_bus: &EventBus,
     line_callback: LineCallback,
 ) -> Result<SubprocessOutput> {
+    run_cmd_streaming_tracked(cmd, cwd, timeout, event_bus, line_callback, None).await
+}
+
+/// Run a shell command with streaming output and process tracking.
+///
+/// Like `run_cmd_streaming`, but registers the child PID with the
+/// `ProcessTracker` for graceful shutdown support.
+pub async fn run_cmd_streaming_tracked(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    event_bus: &EventBus,
+    line_callback: LineCallback,
+    tracker: Option<&ProcessTracker>,
+) -> Result<SubprocessOutput> {
     tracing::debug!(cmd, ?cwd, ?timeout, "spawning streaming subprocess");
 
     let mut child = Command::new("sh")
@@ -131,6 +175,12 @@ pub async fn run_cmd_streaming(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context(format!("failed to spawn: {cmd}"))?;
+
+    // Register the child PID with the process tracker for shutdown coordination.
+    let pid = child.id();
+    if let (Some(tracker), Some(pid)) = (tracker, pid) {
+        tracker.register(pid).await;
+    }
 
     let stdout = child.stdout.take().context("failed to capture stdout")?;
     let stderr = child.stderr.take().context("failed to capture stderr")?;
@@ -201,7 +251,7 @@ pub async fn run_cmd_streaming(
     // Use the EventBus reference to keep it alive (needed for the type system)
     let _ = event_bus;
 
-    match tokio::time::timeout(timeout, read_future).await {
+    let result = match tokio::time::timeout(timeout, read_future).await {
         Ok(Ok(status)) => {
             let result = SubprocessOutput {
                 stdout: stdout_buf,
@@ -229,7 +279,14 @@ pub async fn run_cmd_streaming(
                 timed_out: true,
             })
         }
+    };
+
+    // Unregister the PID — process has exited (or timed out).
+    if let (Some(tracker), Some(pid)) = (tracker, pid) {
+        tracker.unregister(pid).await;
     }
+
+    result
 }
 
 /// Run a command and return just stdout, failing on non-zero exit.

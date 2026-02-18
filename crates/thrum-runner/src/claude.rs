@@ -8,7 +8,8 @@
 //! the existing session, preserving agent context across retries.
 
 use crate::backend::{AiBackend, AiRequest, AiResponse, BackendCapability};
-use crate::subprocess::{SubprocessOutput, run_cmd, run_cmd_with_sandbox};
+use crate::shutdown::ProcessTracker;
+use crate::subprocess::{SubprocessOutput, run_cmd, run_cmd_with_sandbox_tracked};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub struct ClaudeCliBackend {
     pub timeout: Duration,
     /// Whether to use --dangerously-skip-permissions.
     pub skip_permissions: bool,
+    /// Process tracker for graceful shutdown (registers spawned PIDs).
+    pub process_tracker: Option<ProcessTracker>,
 }
 
 impl ClaudeCliBackend {
@@ -33,7 +36,14 @@ impl ClaudeCliBackend {
             default_cwd,
             timeout: CLAUDE_TIMEOUT,
             skip_permissions: false,
+            process_tracker: None,
         }
+    }
+
+    /// Create a new backend with process tracking enabled.
+    pub fn with_process_tracker(mut self, tracker: ProcessTracker) -> Self {
+        self.process_tracker = Some(tracker);
+        self
     }
 }
 
@@ -86,9 +96,14 @@ impl AiBackend for ClaudeCliBackend {
         let cmd = cmd_parts.join(" ");
         tracing::info!(prompt_len = request.prompt.len(), cwd = %cwd.display(), "invoking claude CLI");
 
-        let output =
-            run_cmd_with_sandbox(&cmd, cwd, self.timeout, request.sandbox_profile.as_deref())
-                .await?;
+        let output = run_cmd_with_sandbox_tracked(
+            &cmd,
+            cwd,
+            self.timeout,
+            request.sandbox_profile.as_deref(),
+            self.process_tracker.as_ref(),
+        )
+        .await?;
         let (content, session_id) = parse_claude_output(&output);
 
         Ok(AiResponse {

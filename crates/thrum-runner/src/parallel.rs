@@ -77,6 +77,8 @@ pub struct PipelineContext {
     pub coordination: CoordinationHub,
     /// Policy for handling file conflicts between concurrent agents.
     pub conflict_policy: ConflictPolicy,
+    /// Process tracker for graceful shutdown of spawned agent subprocesses.
+    pub process_tracker: crate::shutdown::ProcessTracker,
 }
 
 /// Result of a single agent run.
@@ -132,10 +134,14 @@ pub async fn run_parallel(
         ),
     });
 
-    // Recover stuck tasks from a previous engine run.
-    // Tasks in "claimed", "implementing", or "integrating" state with no
-    // corresponding agent are orphaned — reset them to a dispatchable state.
-    recover_stuck_tasks(&ctx.db, &ctx.event_bus)?;
+    // Run comprehensive startup recovery: kill orphaned processes, clean
+    // stale worktrees, reset stuck tasks, check repos for leaked changes.
+    crate::shutdown::run_startup_recovery(
+        &ctx.db,
+        &ctx.event_bus,
+        &ctx.worktrees_dir,
+        &ctx.repos_config,
+    )?;
 
     loop {
         if shutdown.is_cancelled() {
@@ -185,15 +191,22 @@ pub async fn run_parallel(
         }
     }
 
-    // Graceful drain: give in-flight agents a short window to finish,
-    // then abort them. Without this, Ctrl+C blocks for 20+ minutes
-    // waiting for long-running Claude invocations to complete.
+    // Graceful shutdown: kill agent child processes, then give tokio tasks
+    // a window to finish. This is a two-phase approach:
+    //   Phase 1: SIGTERM all tracked agent PIDs (claude -p processes), wait 30s, SIGKILL
+    //   Phase 2: Abort remaining tokio tasks (should be fast since children are dead)
     if !join_set.is_empty() {
+        let inflight = join_set.len();
         tracing::info!(
-            count = join_set.len(),
-            "waiting up to 10s for in-flight agents to complete (Ctrl+C again to force quit)"
+            count = inflight,
+            "shutting down: killing agent processes and draining tasks"
         );
-        let drain_deadline = tokio::time::sleep(Duration::from_secs(10));
+
+        // Phase 1: Kill tracked child processes with SIGTERM → 30s → SIGKILL.
+        ctx.process_tracker.kill_all(Duration::from_secs(30)).await;
+
+        // Phase 2: Wait briefly for tokio tasks to notice their children died.
+        let drain_deadline = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(drain_deadline);
         loop {
             tokio::select! {
@@ -206,7 +219,7 @@ pub async fn run_parallel(
                 _ = &mut drain_deadline => {
                     tracing::warn!(
                         remaining = join_set.len(),
-                        "drain timeout — aborting remaining agents"
+                        "drain timeout — aborting remaining tokio tasks"
                     );
                     join_set.abort_all();
                     // Collect the abort results
@@ -259,6 +272,17 @@ pub async fn run_parallel(
             Err(e) => tracing::warn!(error = %e, "failed to prune memory entries"),
         }
     }
+
+    // Run shutdown cleanup: reset in-flight tasks, clean worktrees, check repos.
+    crate::shutdown::run_shutdown_cleanup(
+        &ctx.db,
+        &ctx.event_bus,
+        &ctx.process_tracker,
+        &ctx.worktrees_dir,
+        &ctx.repos_config,
+        Duration::from_secs(5), // Extra grace for any stragglers
+    )
+    .await;
 
     tracing::info!("parallel engine stopped");
     ctx.event_bus.emit(EventKind::EngineLog {
@@ -757,71 +781,6 @@ async fn run_agent_task(
     }
 
     result
-}
-
-/// Recover tasks stuck in transient states from a previous engine run.
-///
-/// On engine startup, any tasks in "claimed", "implementing", or "integrating"
-/// state are orphaned (their agent is no longer running). This function resets
-/// them to a re-dispatchable state so they don't stay stuck forever.
-fn recover_stuck_tasks(db: &redb::Database, event_bus: &crate::event_bus::EventBus) -> Result<()> {
-    let task_store = TaskStore::new(db);
-    let all_tasks = task_store.list(None, None)?;
-    let mut recovered = 0;
-
-    for mut task in all_tasks {
-        let reset_to = match &task.status {
-            thrum_core::task::TaskStatus::Claimed { .. }
-            | thrum_core::task::TaskStatus::Implementing { .. } => {
-                // Agent was working on this but the engine stopped.
-                // Reset to Pending so it gets re-dispatched.
-                Some(thrum_core::task::TaskStatus::Pending)
-            }
-            thrum_core::task::TaskStatus::Integrating => {
-                // Post-approval integration was in progress.
-                // Reset to Approved so it re-enters the integration path.
-                Some(thrum_core::task::TaskStatus::Approved)
-            }
-            thrum_core::task::TaskStatus::Reviewing { .. } => {
-                // Review was in progress — implementation is done, just re-run review.
-                // Reset to Pending to run the full pipeline again (safe, gates will catch issues).
-                Some(thrum_core::task::TaskStatus::Pending)
-            }
-            _ => None,
-        };
-
-        if let Some(new_status) = reset_to {
-            let old_label = task.status.label().to_string();
-            let new_label = new_status.label();
-            tracing::warn!(
-                task_id = %task.id,
-                from = old_label,
-                to = new_label,
-                "recovering stuck task from previous engine run"
-            );
-            task.status = new_status;
-            task.updated_at = chrono::Utc::now();
-            task_store.update(&task)?;
-            recovered += 1;
-
-            event_bus.emit(EventKind::TaskStateChange {
-                task_id: task.id.clone(),
-                repo: task.repo.clone(),
-                from: old_label,
-                to: task.status.label().to_string(),
-            });
-        }
-    }
-
-    if recovered > 0 {
-        tracing::info!(count = recovered, "recovered stuck tasks");
-        event_bus.emit(EventKind::EngineLog {
-            level: thrum_core::event::LogLevel::Info,
-            message: format!("recovered {recovered} stuck tasks from previous run"),
-        });
-    }
-
-    Ok(())
 }
 
 /// Pipeline functions extracted for sharing between sequential and parallel paths.

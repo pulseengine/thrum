@@ -386,7 +386,7 @@ async fn main() -> Result<()> {
             let db = open_db()?;
             let repos_config = ReposConfig::load(&cli.config)?;
             let pipeline = PipelineConfig::load(&cli.pipeline)?;
-            let registry = build_registry(&pipeline)?;
+            let registry = build_registry(&pipeline, None)?;
 
             let roles_config = if pipeline.roles.is_empty() {
                 thrum_core::role::RolesConfig::default()
@@ -436,6 +436,7 @@ async fn main() -> Result<()> {
                 worktrees_dir: pipeline.engine.worktrees_dir,
                 coordination,
                 conflict_policy,
+                process_tracker: thrum_runner::shutdown::ProcessTracker::new(),
             });
 
             watch::run_watch_tui(ctx).await
@@ -591,16 +592,27 @@ impl PipelineConfig {
 ///
 /// If `[[backends]]` are configured, uses config-driven registration.
 /// Otherwise falls back to hardcoded defaults (Claude CLI + Anthropic API).
-fn build_registry(pipeline: &PipelineConfig) -> Result<BackendRegistry> {
+fn build_registry(
+    pipeline: &PipelineConfig,
+    process_tracker: Option<thrum_runner::shutdown::ProcessTracker>,
+) -> Result<BackendRegistry> {
     let default_cwd = std::env::current_dir()?;
 
     let registry = if !pipeline.backends.is_empty() {
         // Config-driven: any coding agent can be plugged in via pipeline.toml
-        thrum_runner::backend::build_registry_from_config(&pipeline.backends, &default_cwd)?
+        thrum_runner::backend::build_registry_from_config_tracked(
+            &pipeline.backends,
+            &default_cwd,
+            process_tracker,
+        )?
     } else {
         // Fallback: hardcoded Claude + Anthropic API (backward compatible)
         let mut registry = BackendRegistry::new();
-        registry.register(Box::new(ClaudeCliBackend::new(default_cwd)));
+        let mut claude = ClaudeCliBackend::new(default_cwd);
+        if let Some(tracker) = process_tracker {
+            claude.process_tracker = Some(tracker);
+        }
+        registry.register(Box::new(claude));
         if let Ok(backend) =
             thrum_runner::anthropic::AnthropicApiBackend::from_env("claude-sonnet-4-5-20250929")
         {
@@ -735,7 +747,10 @@ async fn cmd_run_parallel(
     config_path: PathBuf,
 ) -> Result<()> {
     let pipeline = PipelineConfig::load(pipeline_config)?;
-    let registry = build_registry(&pipeline)?;
+
+    // Create the process tracker for graceful shutdown of agent subprocesses.
+    let process_tracker = thrum_runner::shutdown::ProcessTracker::new();
+    let registry = build_registry(&pipeline, Some(process_tracker.clone()))?;
     let shared_db = Arc::new(thrum_db::open_db(db_path)?);
 
     // Check if any repos have advanced since last Thrum run
@@ -775,12 +790,33 @@ async fn cmd_run_parallel(
     let shutdown = CancellationToken::new();
     let shutdown_signal = shutdown.clone();
 
-    // Signal handler for graceful shutdown
+    // Signal handler for graceful shutdown: handles both SIGINT (Ctrl+C) and SIGTERM.
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::info!("received Ctrl+C, initiating graceful shutdown");
-            shutdown_signal.cancel();
+        let ctrl_c = tokio::signal::ctrl_c();
+
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
+
+            tokio::select! {
+                _ = ctrl_c => {
+                    tracing::info!("received SIGINT (Ctrl+C), initiating graceful shutdown");
+                }
+                _ = sigterm.recv() => {
+                    tracing::info!("received SIGTERM, initiating graceful shutdown");
+                }
+            }
         }
+
+        #[cfg(not(unix))]
+        {
+            let _ = ctrl_c.await;
+            tracing::info!("received Ctrl+C, initiating graceful shutdown");
+        }
+
+        shutdown_signal.cancel();
     });
 
     // Spawn A2A/HTTP API server if --serve was passed.
@@ -831,6 +867,7 @@ async fn cmd_run_parallel(
         worktrees_dir: pipeline.engine.worktrees_dir,
         coordination,
         conflict_policy,
+        process_tracker: process_tracker.clone(),
     });
 
     let config = EngineConfig {
@@ -884,7 +921,7 @@ async fn cmd_run(
     check_repos_advanced(db, repos_config);
 
     let pipeline = PipelineConfig::load(pipeline_config)?;
-    let registry = build_registry(&pipeline)?;
+    let registry = build_registry(&pipeline, None)?;
     let integration_steps = pipeline
         .gates
         .integration
