@@ -1855,7 +1855,7 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
         let _ = write!(
             buf,
             "<button class=\"btn btn-retry btn-sm\" \
-             onclick=\"retryTask({id})\" \
+             onclick=\"retryTask({id}, this)\" \
              title=\"Reset to pending and clear retry count\">\u{21bb} Retry</button>",
         );
     }
@@ -1877,7 +1877,7 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
     let _ = write!(
         buf,
         "<button class=\"btn btn-reject btn-sm\" \
-         onclick=\"deleteTask({id})\" \
+         onclick=\"deleteTask({id}, this)\" \
          title=\"Delete TASK-{id:04}\">\u{2715}</button>",
     );
 

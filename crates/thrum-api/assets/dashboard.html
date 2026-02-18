@@ -163,34 +163,71 @@
     // Buttons rendered inside the morphed #task-table use onclick+fetch
     // because idiomorph morph cycles don't reliably bind hx-* attributes.
 
-    function taskAction(url, body) {
+    function taskAction(url, body, triggerBtn) {
         var opts = { method: 'POST' };
         if (body) {
             opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
             opts.body = body;
         }
+        // Disable the triggering button to prevent double-clicks and show feedback
+        if (triggerBtn) {
+            triggerBtn.disabled = true;
+            triggerBtn.dataset.originalText = triggerBtn.textContent;
+            triggerBtn.textContent = '\u2026';
+        }
         fetch(url, opts)
-            .then(function(r) { return r.text(); })
+            .then(function(r) {
+                if (!r.ok) {
+                    throw new Error('Server returned ' + r.status + ' ' + r.statusText);
+                }
+                return r.text();
+            })
             .then(function(html) {
-                var el = document.getElementById('task-action-result');
-                el.innerHTML = html;
-                setTimeout(function() { el.innerHTML = ''; }, 5000);
-                htmx.trigger(document.getElementById('task-table'), 'refreshNow');
-                htmx.trigger(document.getElementById('status-counts'), 'refreshNow');
+                showActionResult(html);
+                var taskTable = document.getElementById('task-table');
+                var statusCounts = document.getElementById('status-counts');
+                if (taskTable) htmx.trigger(taskTable, 'refreshNow');
+                if (statusCounts) htmx.trigger(statusCounts, 'refreshNow');
+            })
+            .catch(function(err) {
+                // Build error message safely using DOM methods (no raw innerHTML)
+                var errDiv = document.createElement('div');
+                errDiv.className = 'action-result error';
+                errDiv.textContent = 'Action failed: ' + err.message;
+                showActionResult(errDiv.outerHTML);
+            })
+            .finally(function() {
+                if (triggerBtn) {
+                    triggerBtn.disabled = false;
+                    if (triggerBtn.dataset.originalText) {
+                        triggerBtn.textContent = triggerBtn.dataset.originalText;
+                    }
+                }
             });
     }
 
-    function retryTask(taskId) {
-        taskAction('/dashboard/tasks/' + taskId + '/retry');
+    // Show a result message in the action-result area, auto-clearing after timeout.
+    function showActionResult(html) {
+        var el = document.getElementById('task-action-result');
+        if (!el) return;
+        el.innerHTML = html;
+        setTimeout(function() {
+            var el2 = document.getElementById('task-action-result');
+            if (el2) el2.innerHTML = '';
+        }, 5000);
+    }
+
+    function retryTask(taskId, btn) {
+        taskAction('/dashboard/tasks/' + taskId + '/retry', null, btn);
     }
 
     function setTaskStatus(taskId, status) {
         taskAction('/dashboard/tasks/' + taskId + '/status', 'status=' + encodeURIComponent(status));
     }
 
-    function deleteTask(taskId) {
+    function deleteTask(taskId, btn) {
         if (confirm('Delete TASK-' + String(taskId).padStart(4, '0') + '?')) {
-            taskAction('/dashboard/tasks/' + taskId + '/delete');
+            taskAction('/dashboard/tasks/' + taskId + '/delete', null, btn);
         }
     }
 

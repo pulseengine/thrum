@@ -619,6 +619,38 @@ header .version {
 .badge-decision          { background: #1a2a3a; color: var(--cyan); }
 .badge-context           { background: #2a2a1a; color: var(--amber); }
 
+/* ── Action Result Notifications ───────────── */
+
+#task-action-result:empty {
+    display: none;
+}
+
+.action-result {
+    padding: 10px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    margin-bottom: 10px;
+    animation: fadeIn 0.2s ease-out;
+}
+
+.action-result.success {
+    background: #1a2a1a;
+    border: 1px solid var(--green);
+    color: var(--green);
+}
+
+.action-result.error {
+    background: #2a1a1a;
+    border: 1px solid var(--red);
+    color: var(--red);
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-4px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
 /* ── Action Buttons ────────────────────────── */
 
 .actions {
