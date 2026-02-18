@@ -1,0 +1,401 @@
+/* Thrum Help Page — additional styles */
+
+.header-link {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.header-link:hover {
+    text-decoration: underline;
+}
+
+.back-link {
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 12px;
+}
+
+.back-link:hover {
+    text-decoration: underline;
+}
+
+.help-intro {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 24px;
+    font-size: 13px;
+    color: var(--text);
+    line-height: 1.7;
+}
+
+/* ── Sections ─────────────────────────── */
+
+.help-section {
+    margin-bottom: 32px;
+}
+
+.help-section h2 {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+.help-section p {
+    font-size: 13px;
+    color: var(--text);
+    margin-bottom: 12px;
+    line-height: 1.7;
+}
+
+.help-section ul {
+    list-style: none;
+    padding: 0;
+    margin-bottom: 12px;
+}
+
+.help-section ul li {
+    padding: 4px 0 4px 20px;
+    font-size: 13px;
+    position: relative;
+}
+
+.help-section ul li::before {
+    content: '\2022';
+    color: var(--accent);
+    position: absolute;
+    left: 4px;
+}
+
+.help-section code {
+    background: var(--surface-raised);
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 12px;
+    color: var(--cyan);
+}
+
+/* ── Diagram ──────────────────────────── */
+
+.diagram {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 20px;
+    overflow-x: auto;
+}
+
+.diagram pre {
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text);
+}
+
+/* ── Stage Cards ──────────────────────── */
+
+.stage-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 12px;
+}
+
+.stage-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.stage-header h3 {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.stage-abbr {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+    border-radius: 4px;
+    background: var(--surface-raised);
+    color: var(--text-muted);
+    letter-spacing: 0.5px;
+    min-width: 28px;
+    text-align: center;
+}
+
+.stage-abbr.stage-active {
+    background: #1a2a3a;
+    color: var(--cyan);
+}
+
+.stage-abbr.stage-gate {
+    background: #2a2a1a;
+    color: var(--amber);
+}
+
+.stage-abbr.stage-review {
+    background: #2a2a1a;
+    color: var(--amber);
+}
+
+.stage-abbr.stage-approval {
+    background: #2a2a1a;
+    color: var(--amber);
+}
+
+.stage-abbr.stage-done {
+    background: #1a2a1a;
+    color: var(--green);
+}
+
+.stage-card p {
+    font-size: 13px;
+    color: var(--text);
+    line-height: 1.7;
+    margin-bottom: 8px;
+}
+
+.stage-card ul {
+    list-style: none;
+    padding: 0;
+    margin: 8px 0;
+}
+
+.stage-card ul li {
+    padding: 3px 0 3px 20px;
+    font-size: 13px;
+    position: relative;
+}
+
+.stage-card ul li::before {
+    content: '\2022';
+    color: var(--accent);
+    position: absolute;
+    left: 4px;
+}
+
+.stage-next {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 8px;
+}
+
+.stage-next strong {
+    color: var(--green);
+}
+
+.stage-fail {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 4px;
+}
+
+.stage-fail strong {
+    color: var(--red);
+}
+
+/* ── Retry Table ──────────────────────── */
+
+.retry-table {
+    margin: 12px 0;
+}
+
+.retry-table table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.retry-table th,
+.retry-table td {
+    padding: 10px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+}
+
+.retry-table th {
+    background: var(--surface-raised);
+    font-size: 11px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    font-weight: 600;
+}
+
+.retry-table tr:last-child td {
+    border-bottom: none;
+}
+
+/* ── Budget Features ──────────────────── */
+
+.budget-features li {
+    padding: 4px 0 4px 20px;
+}
+
+/* ── Status Reference Grid ────────────── */
+
+.status-ref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.status-ref-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+}
+
+/* ── Timeline Reference ───────────────── */
+
+.timeline-ref {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin: 12px 0;
+}
+
+.timeline-ref-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.timeline-arrow {
+    color: var(--text-muted);
+    font-size: 14px;
+}
+
+.timeline-colors {
+    display: flex;
+    gap: 20px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.timeline-colors div {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* ── Pipeline Legend (main dashboard) ──── */
+
+.pipeline-legend {
+    margin-bottom: 16px;
+}
+
+.pipeline-legend summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-muted);
+    padding: 8px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    user-select: none;
+}
+
+.pipeline-legend summary::-webkit-details-marker {
+    display: none;
+}
+
+.pipeline-legend summary::before {
+    content: '\25B6';
+    font-size: 8px;
+    transition: transform 0.2s;
+    color: var(--accent);
+}
+
+.pipeline-legend[open] summary::before {
+    transform: rotate(90deg);
+}
+
+.pipeline-legend[open] summary {
+    border-radius: 8px 8px 0 0;
+    border-bottom-color: transparent;
+}
+
+.legend-content {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: none;
+    border-radius: 0 0 8px 8px;
+    padding: 14px 16px;
+}
+
+.legend-flow {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.legend-flow .timeline-step {
+    cursor: help;
+}
+
+.legend-flow .flow-arrow {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+.legend-colors {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+}
+
+.legend-colors div {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.legend-help-link {
+    margin-left: auto;
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 11px;
+}
+
+.legend-help-link:hover {
+    text-decoration: underline;
+}

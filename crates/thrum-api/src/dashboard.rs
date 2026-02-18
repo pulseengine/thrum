@@ -32,6 +32,8 @@ const LIVE_HTML: &str = include_str!("../assets/live.html");
 const LIVE_CSS: &str = include_str!("../assets/live.css");
 const REVIEW_HTML: &str = include_str!("../assets/review.html");
 const REVIEW_CSS: &str = include_str!("../assets/review.css");
+const HELP_HTML: &str = include_str!("../assets/help.html");
+const HELP_CSS: &str = include_str!("../assets/help.css");
 
 // ─── Router ─────────────────────────────────────────────────────────────
 
@@ -41,10 +43,13 @@ const REVIEW_CSS: &str = include_str!("../assets/review.css");
 pub fn dashboard_router() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/dashboard", get(index))
+        .route("/dashboard/help", get(help_page))
+        .route("/dashboard/docs", get(help_page))
         .route("/dashboard/live", get(live_index))
         .route("/dashboard/assets/style.css", get(stylesheet))
         .route("/dashboard/assets/live.css", get(live_stylesheet))
         .route("/dashboard/assets/review.css", get(review_stylesheet))
+        .route("/dashboard/assets/help.css", get(help_stylesheet))
         .route("/dashboard/partials/status", get(status_partial))
         .route("/dashboard/partials/tasks", get(tasks_partial))
         .route("/dashboard/partials/activity", get(activity_partial))
@@ -113,6 +118,20 @@ async fn review_stylesheet() -> Response {
         REVIEW_CSS,
     )
         .into_response()
+}
+
+async fn help_stylesheet() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        HELP_CSS,
+    )
+        .into_response()
+}
+
+/// GET /dashboard/help (and /dashboard/docs) — self-contained pipeline reference.
+async fn help_page() -> Html<&'static str> {
+    Html(HELP_HTML)
 }
 
 // ─── Review Page ────────────────────────────────────────────────────────
@@ -1600,7 +1619,102 @@ async fn traceability_partial(
 
 // ─── Helpers ────────────────────────────────────────────────────────────
 
+/// Stage name, description, and docs anchor for pipeline timeline tooltips.
+const PIPELINE_STEPS: [(&str, &str, &str, &str); 9] = [
+    (
+        "P",
+        "Pending",
+        "Task is queued and waiting for an agent to pick it up.",
+        "pending",
+    ),
+    (
+        "I",
+        "Implementing",
+        "An agent is actively writing code for this task.",
+        "implementing",
+    ),
+    (
+        "G1",
+        "Gate 1: Quality",
+        "Automated quality checks: cargo fmt, clippy, and tests.",
+        "gate1",
+    ),
+    (
+        "R",
+        "Reviewing",
+        "AI reviewer is analyzing the implementation for correctness.",
+        "reviewing",
+    ),
+    (
+        "G2",
+        "Gate 2: Proof",
+        "Formal verification checks: Z3 and Rocq proofs.",
+        "gate2",
+    ),
+    (
+        "A",
+        "Awaiting Approval",
+        "Implementation passed gates; waiting for human approval.",
+        "approval",
+    ),
+    (
+        "Int",
+        "Integrating",
+        "Merging changes into the target branch.",
+        "integrating",
+    ),
+    (
+        "CI",
+        "Awaiting CI",
+        "PR created; waiting for CI pipeline to pass.",
+        "ci",
+    ),
+    (
+        "M",
+        "Merged",
+        "Task is complete and merged into the main branch.",
+        "merged",
+    ),
+];
+
+/// Status badge tooltip text: explains the current state and what happens next.
+fn status_tooltip(status: &TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Pending => "Queued for processing. An agent will claim this task next.",
+        TaskStatus::Claimed { .. } => "An agent has claimed this task and will begin shortly.",
+        TaskStatus::Implementing { .. } => "Agent is writing code. Next: Gate 1 quality checks.",
+        TaskStatus::Gate1Failed { .. } => {
+            "Quality checks failed (fmt/clippy/test). Task returns to Implementing for retry."
+        }
+        TaskStatus::Reviewing { .. } => {
+            "AI reviewer is checking the code. Next: Gate 2 proof checks."
+        }
+        TaskStatus::Gate2Failed { .. } => {
+            "Proof checks failed (Z3/Rocq). Task returns to Implementing for retry."
+        }
+        TaskStatus::AwaitingApproval { .. } => {
+            "All gates passed. A human must approve or reject this task."
+        }
+        TaskStatus::Approved => "Human approved. Task will be integrated into the target branch.",
+        TaskStatus::Rejected { .. } => {
+            "Human rejected. Task returns to Implementing with feedback."
+        }
+        TaskStatus::Integrating => {
+            "Merging changes into the target branch. Next: push and create PR."
+        }
+        TaskStatus::Gate3Failed { .. } => {
+            "Integration failed. Task returns to Implementing for retry."
+        }
+        TaskStatus::AwaitingCI { .. } => "PR created and pushed. Waiting for CI pipeline to pass.",
+        TaskStatus::CIFailed { .. } => "CI pipeline failed. Needs human review or retry.",
+        TaskStatus::Merged { .. } => "Task is complete. Changes are merged into main.",
+    }
+}
+
 /// Render an inline timeline showing pipeline progress as small step indicators.
+///
+/// Each step has a tooltip with the full stage name and description, and links
+/// to the relevant section of the help page.
 fn render_inline_timeline(status: &TaskStatus) -> String {
     let stage = match status {
         TaskStatus::Pending => 0,
@@ -1628,9 +1742,8 @@ fn render_inline_timeline(status: &TaskStatus) -> String {
             | TaskStatus::Rejected { .. }
     );
 
-    let steps = ["P", "I", "G1", "R", "G2", "A", "Int", "CI", "M"];
-    let mut out = String::with_capacity(256);
-    for (i, &step) in steps.iter().enumerate() {
+    let mut out = String::with_capacity(512);
+    for (i, &(abbr, name, desc, anchor)) in PIPELINE_STEPS.iter().enumerate() {
         let class = if i < stage {
             "timeline-step done"
         } else if i == stage && is_failed {
@@ -1640,7 +1753,11 @@ fn render_inline_timeline(status: &TaskStatus) -> String {
         } else {
             "timeline-step"
         };
-        let _ = write!(out, "<span class=\"{class}\">{step}</span>");
+        let _ = write!(
+            out,
+            "<a href=\"/dashboard/help#{anchor}\" class=\"{class}\" \
+             title=\"{name}: {desc}\">{abbr}</a>",
+        );
     }
     out
 }
@@ -1672,13 +1789,14 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
         ""
     };
 
+    let badge_tip = status_tooltip(&task.status);
     let _ = write!(
         buf,
         "<tr id=\"task-row-{id}\" class=\"task-row\">\
          <td class=\"task-id\">TASK-{id:04}</td>\
          <td>{repo}</td>\
          <td>{title}</td>\
-         <td><span class=\"badge badge-{label}\">{label}</span></td>\
+         <td><span class=\"badge badge-{label}\" title=\"{badge_tip}\">{label}</span></td>\
          <td><div class=\"timeline\">{timeline}</div></td>\
          <td><span class=\"{retry_class}\" title=\"{retries} of {max_retries} retries used\">\
          {retries}/{max_retries}</span></td>\

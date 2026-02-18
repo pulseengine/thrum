@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Thrum — Pipeline Reference</title>
+    <link rel="stylesheet" href="/dashboard/assets/style.css">
+    <link rel="stylesheet" href="/dashboard/assets/help.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1><a href="/dashboard" class="header-link">thrum</a></h1>
+            <div class="version">
+                <a href="/dashboard" class="back-link">&larr; dashboard</a>
+                pipeline reference
+            </div>
+        </header>
+
+        <div class="help-intro">
+            <p>Thrum is an orchestration engine for autonomous AI-driven development.
+            Tasks move through a gated pipeline with configurable quality, proof, and
+            integration checks. This page documents every stage, gate, and mechanism.</p>
+        </div>
+
+        <!-- ── State Machine Diagram ───────────────────── -->
+        <div class="help-section" id="state-machine">
+            <h2>State Machine</h2>
+            <p>Every task follows this pipeline from creation to merge. Failed gates
+            and human rejections cycle the task back to Implementing for retry.</p>
+            <div class="diagram">
+<pre>
+  ┌─────────┐    ┌──────────────┐    ┌──────────────┐    ┌───────────┐
+  │ Pending │───▶│ Implementing │───▶│ Gate 1:      │───▶│ Reviewing │
+  └─────────┘    └──────────────┘    │ Quality      │    └───────────┘
+                       ▲             └──────────────┘         │
+                       │                   │ fail             │
+                       │◄──────────────────┘                  ▼
+                       │                              ┌──────────────┐
+                       │                              │ Gate 2:      │
+                       │                              │ Proof        │
+                       │                              └──────────────┘
+                       │                                    │ fail │
+                       │◄───────────────────────────────────┘      │
+                       │                                           ▼
+                       │         ┌──────────┐           ┌────────────────┐
+                       │◄────────│ Rejected │◄──────────│   Awaiting     │
+                       │         └──────────┘    reject  │   Approval     │
+                       │                                 └────────────────┘
+                       │                                        │ approve
+                       │                                        ▼
+                       │                              ┌──────────────┐
+                       │                              │ Integrating  │
+                       │                              └──────────────┘
+                       │                                    │ fail │
+                       │◄───────────────────────────────────┘      │
+                       │                                           ▼
+                       │                                 ┌──────────────┐
+                       │                                 │ Awaiting CI  │
+                       │                                 └──────────────┘
+                       │                                       │ fail │
+                       │◄──────────────────────────────────────┘      │
+                                                                      ▼
+                                                              ┌────────────┐
+                                                              │   Merged   │
+                                                              └────────────┘
+</pre>
+            </div>
+        </div>
+
+        <!-- ── Pipeline Stages ─────────────────────────── -->
+        <div class="help-section" id="stages">
+            <h2>Pipeline Stages</h2>
+
+            <div class="stage-card" id="pending">
+                <div class="stage-header">
+                    <span class="stage-abbr">P</span>
+                    <h3>Pending</h3>
+                </div>
+                <p>Task is queued and waiting for an available agent to pick it up.
+                Tasks are dispatched in priority order — the engine selects the
+                highest-priority pending task that fits within the remaining budget.</p>
+                <div class="stage-next">Next: <strong>Implementing</strong> (when an agent claims the task)</div>
+            </div>
+
+            <div class="stage-card" id="implementing">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-active">I</span>
+                    <h3>Implementing</h3>
+                </div>
+                <p>An AI agent is actively writing code on a dedicated branch.
+                The agent receives the task description, acceptance criteria,
+                the target repo's CLAUDE.md conventions, and any memory context
+                from previous attempts. Implementation happens in an isolated
+                git worktree to avoid conflicts.</p>
+                <div class="stage-next">Next: <strong>Gate 1: Quality</strong> (automatic on agent completion)</div>
+            </div>
+
+            <div class="stage-card" id="gate1">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-gate">G1</span>
+                    <h3>Gate 1: Quality</h3>
+                </div>
+                <p>Automated quality checks run against the task branch. These are
+                configurable per-repo but typically include:</p>
+                <ul>
+                    <li><strong>cargo fmt --check</strong> — formatting compliance</li>
+                    <li><strong>cargo clippy</strong> — lint and static analysis</li>
+                    <li><strong>cargo test</strong> — unit and integration tests</li>
+                </ul>
+                <p>All checks must pass for the gate to open. If any check fails,
+                the task cycles back to <strong>Implementing</strong> for retry.</p>
+                <div class="stage-fail">On failure: returns to <strong>Implementing</strong> (retry count incremented)</div>
+                <div class="stage-next">On pass: <strong>Reviewing</strong></div>
+            </div>
+
+            <div class="stage-card" id="reviewing">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-review">R</span>
+                    <h3>Reviewing</h3>
+                </div>
+                <p>A separate AI reviewer agent examines the implementation for
+                correctness, security, and adherence to requirements. The reviewer
+                produces a structured analysis including a diff summary, acceptance
+                criteria mapping, and a recommendation.</p>
+                <div class="stage-next">Next: <strong>Gate 2: Proof</strong> (automatic on review completion)</div>
+            </div>
+
+            <div class="stage-card" id="gate2">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-gate">G2</span>
+                    <h3>Gate 2: Proof</h3>
+                </div>
+                <p>Formal verification checks for mathematical correctness. These
+                are opt-in and typically include:</p>
+                <ul>
+                    <li><strong>Z3 SMT solver</strong> — automated theorem proving</li>
+                    <li><strong>Rocq (Coq) proofs</strong> — interactive proof verification</li>
+                </ul>
+                <p>If no proof checks are configured, this gate passes automatically.</p>
+                <div class="stage-fail">On failure: returns to <strong>Implementing</strong> (retry count incremented)</div>
+                <div class="stage-next">On pass: <strong>Awaiting Approval</strong></div>
+            </div>
+
+            <div class="stage-card" id="approval">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-approval">A</span>
+                    <h3>Awaiting Approval</h3>
+                </div>
+                <p>The task has passed all automated gates and is waiting for a human
+                to review and approve it. The dashboard provides a full review page
+                with the diff, acceptance criteria, gate reports, and reviewer output.</p>
+                <ul>
+                    <li><strong>Approve</strong> — moves the task to Integration</li>
+                    <li><strong>Reject</strong> — returns to Implementing with feedback for the agent</li>
+                </ul>
+                <div class="stage-next">On approve: <strong>Integrating</strong></div>
+                <div class="stage-fail">On reject: returns to <strong>Implementing</strong> with feedback</div>
+            </div>
+
+            <div class="stage-card" id="integrating">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-active">Int</span>
+                    <h3>Integrating</h3>
+                </div>
+                <p>The approved changes are being merged into the target branch.
+                The engine performs a git merge (or rebase) from the task branch
+                into the main branch. If configured, a PR is created and pushed
+                to the remote.</p>
+                <div class="stage-fail">On failure: returns to <strong>Implementing</strong> (merge conflicts)</div>
+                <div class="stage-next">On success: <strong>Awaiting CI</strong> or <strong>Merged</strong></div>
+            </div>
+
+            <div class="stage-card" id="ci">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-active">CI</span>
+                    <h3>Awaiting CI</h3>
+                </div>
+                <p>A pull request has been created and pushed. The engine polls
+                the CI pipeline status. If CI passes, the task moves to Merged.
+                If CI fails, the task enters CIFailed status for human review.</p>
+                <div class="stage-fail">On failure: <strong>CI Failed</strong> (needs human review or retry)</div>
+                <div class="stage-next">On pass: <strong>Merged</strong></div>
+            </div>
+
+            <div class="stage-card" id="merged">
+                <div class="stage-header">
+                    <span class="stage-abbr stage-done">M</span>
+                    <h3>Merged</h3>
+                </div>
+                <p>The task is complete. All changes have been merged into the main
+                branch and (if configured) the PR has been merged. This is the
+                terminal state — no further transitions are possible.</p>
+            </div>
+        </div>
+
+        <!-- ── Retry Logic ─────────────────────────────── -->
+        <div class="help-section" id="retry-logic">
+            <h2>Retry Logic</h2>
+            <p>When a task fails a gate or is rejected by a human, it cycles back
+            to <strong>Implementing</strong> for another attempt. The engine tracks
+            retries with an escalating strategy:</p>
+            <div class="retry-table">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Retry</th>
+                            <th>Strategy</th>
+                            <th>Description</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td>1–3</td>
+                            <td><span class="badge badge-normal">normal</span></td>
+                            <td>Standard retry with gate failure feedback</td>
+                        </tr>
+                        <tr>
+                            <td>4–6</td>
+                            <td><span class="badge badge-expanded-context">expanded-context</span></td>
+                            <td>Agent receives additional context and memory entries</td>
+                        </tr>
+                        <tr>
+                            <td>7–9</td>
+                            <td><span class="badge badge-different-approach">different-approach</span></td>
+                            <td>Agent is instructed to try a fundamentally different approach</td>
+                        </tr>
+                        <tr>
+                            <td>10</td>
+                            <td><span class="badge badge-human-review">human-review</span></td>
+                            <td>Maximum retries reached; task requires human intervention</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <p>The convergence tracker detects repeated failure patterns (same error
+            signature across attempts) and escalates the strategy earlier when the
+            task appears stuck in a loop.</p>
+        </div>
+
+        <!-- ── Budget Model ────────────────────────────── -->
+        <div class="help-section" id="budget">
+            <h2>Budget Model</h2>
+            <p>Thrum tracks API token usage to prevent runaway spending. The budget
+            system provides:</p>
+            <ul class="budget-features">
+                <li><strong>Daily budget cap</strong> — maximum tokens allowed per 24-hour period</li>
+                <li><strong>Per-task budget</strong> — individual task spending limits</li>
+                <li><strong>Usage tracking</strong> — real-time token consumption monitoring</li>
+                <li><strong>Budget bar</strong> — visual indicator on the dashboard header</li>
+            </ul>
+            <p>When the daily budget is exhausted, the engine pauses task dispatching
+            until the budget window resets. Budget configuration lives in
+            <code>configs/pipeline.toml</code> under the <code>[budget]</code> section.</p>
+        </div>
+
+        <!-- ── Status Reference ────────────────────────── -->
+        <div class="help-section" id="status-reference">
+            <h2>Status Reference</h2>
+            <p>Quick reference for all task statuses and their badge colors:</p>
+            <div class="status-ref-grid">
+                <div class="status-ref-item">
+                    <span class="badge badge-pending">pending</span>
+                    <span>Queued for processing</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-implementing">implementing</span>
+                    <span>Agent is writing code</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-gate1-failed">gate1-failed</span>
+                    <span>Quality checks failed</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-reviewing">reviewing</span>
+                    <span>AI reviewer analyzing code</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-gate2-failed">gate2-failed</span>
+                    <span>Proof checks failed</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-awaiting-approval">awaiting-approval</span>
+                    <span>Needs human approval</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-approved">approved</span>
+                    <span>Human approved</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-rejected">rejected</span>
+                    <span>Human rejected</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-integrating">integrating</span>
+                    <span>Merging into target branch</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-gate3-failed">gate3-failed</span>
+                    <span>Integration failed</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-awaiting-ci">awaiting-ci</span>
+                    <span>Waiting for CI to pass</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-ci-failed">ci-failed</span>
+                    <span>CI pipeline failed</span>
+                </div>
+                <div class="status-ref-item">
+                    <span class="badge badge-merged">merged</span>
+                    <span>Complete and merged</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── Timeline Key ────────────────────────────── -->
+        <div class="help-section" id="timeline-key">
+            <h2>Timeline Key</h2>
+            <p>The inline timeline in the task table uses these abbreviations:</p>
+            <div class="timeline-ref">
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">P</span>
+                    <span>Pending</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step active">I</span>
+                    <span>Implementing</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">G1</span>
+                    <span>Gate 1</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">R</span>
+                    <span>Reviewing</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">G2</span>
+                    <span>Gate 2</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">A</span>
+                    <span>Approval</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">Int</span>
+                    <span>Integrating</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step">CI</span>
+                    <span>CI</span>
+                </div>
+                <span class="timeline-arrow">&rarr;</span>
+                <div class="timeline-ref-item">
+                    <span class="timeline-step done">M</span>
+                    <span>Merged</span>
+                </div>
+            </div>
+            <div class="timeline-colors">
+                <div><span class="timeline-step">P</span> Default (not reached)</div>
+                <div><span class="timeline-step done">P</span> Done (completed)</div>
+                <div><span class="timeline-step active">I</span> Active (current stage)</div>
+                <div><span class="timeline-step failed">G1</span> Failed (gate/rejection)</div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

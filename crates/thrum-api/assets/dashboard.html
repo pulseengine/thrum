@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Thrum Dashboard</title>
     <link rel="stylesheet" href="/dashboard/assets/style.css">
+    <link rel="stylesheet" href="/dashboard/assets/help.css">
     <script src="https://unpkg.com/htmx.org@2.0.4"
             integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
             crossorigin="anonymous"></script>
@@ -18,6 +19,7 @@
                 <span class="connection-dot" id="conn-dot"></span>
                 <span class="htmx-indicator pulse" id="poll-indicator"></span>
                 dashboard
+                <a href="/dashboard/help" class="header-help-link" title="Pipeline reference and documentation">?</a>
             </div>
         </header>
 
@@ -36,6 +38,39 @@
              hx-swap="morph:innerHTML"
              hx-indicator="#poll-indicator">
         </div>
+
+        <!-- Pipeline Legend — collapsible key showing pipeline flow -->
+        <details class="pipeline-legend">
+            <summary>Pipeline Legend &mdash; hover timeline steps for details</summary>
+            <div class="legend-content">
+                <div class="legend-flow">
+                    <a href="/dashboard/help#pending" class="timeline-step" title="Pending: Task is queued">P</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#implementing" class="timeline-step active" title="Implementing: Agent writing code">I</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#gate1" class="timeline-step" title="Gate 1: Quality checks (fmt, clippy, test)">G1</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#reviewing" class="timeline-step" title="Reviewing: AI reviewer analyzing code">R</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#gate2" class="timeline-step" title="Gate 2: Proof checks (Z3, Rocq)">G2</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#approval" class="timeline-step" title="Awaiting Approval: Needs human review">A</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#integrating" class="timeline-step" title="Integrating: Merging into target branch">Int</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#ci" class="timeline-step" title="Awaiting CI: PR pushed, waiting for CI">CI</a>
+                    <span class="flow-arrow">&rarr;</span>
+                    <a href="/dashboard/help#merged" class="timeline-step done" title="Merged: Task complete">M</a>
+                </div>
+                <div class="legend-colors">
+                    <div><span class="timeline-step">P</span> Not reached</div>
+                    <div><span class="timeline-step done">P</span> Completed</div>
+                    <div><span class="timeline-step active">I</span> Active</div>
+                    <div><span class="timeline-step failed">G1</span> Failed</div>
+                    <a href="/dashboard/help" class="legend-help-link">Full pipeline docs &rarr;</a>
+                </div>
+            </div>
+        </details>
 
         <!-- Task Queue — polls every 15s, morph preserves dropdowns/checkboxes -->
         <div class="section">
