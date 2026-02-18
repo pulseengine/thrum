@@ -40,6 +40,23 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    transition: opacity 0.6s ease, max-height 0.6s ease;
+    max-height: 600px;
+    overflow: hidden;
+}
+
+.agent-card.agent-card-collapsed {
+    opacity: 0.4;
+    max-height: 52px;
+    padding: 10px 14px;
+    gap: 0;
+    cursor: pointer;
+}
+
+.agent-card.agent-card-collapsed .agent-log,
+.agent-card.agent-card-collapsed .agent-files,
+.agent-card.agent-card-collapsed .agent-meta {
+    display: none;
 }
 
 .agent-header {
@@ -56,6 +73,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 70%;
+    text-decoration: none;
+}
+
+.agent-title:hover {
+    text-decoration: underline;
+    opacity: 0.85;
 }
 
 .agent-badge {

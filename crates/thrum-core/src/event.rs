@@ -47,6 +47,9 @@ pub enum EventKind {
         agent_id: AgentId,
         task_id: TaskId,
         repo: RepoName,
+        /// Human-readable task title for display in dashboards.
+        #[serde(default)]
+        task_title: String,
     },
 
     /// A line of output from an agent subprocess.
@@ -290,8 +293,17 @@ impl std::fmt::Display for PipelineEvent {
             } => write!(f, "[{ts}] {task_id} ({repo}): {from} -> {to}"),
 
             EventKind::AgentStarted {
-                agent_id, task_id, ..
-            } => write!(f, "[{ts}] {agent_id} started on {task_id}"),
+                agent_id,
+                task_id,
+                task_title,
+                ..
+            } => {
+                if task_title.is_empty() {
+                    write!(f, "[{ts}] {agent_id} started on {task_id}")
+                } else {
+                    write!(f, "[{ts}] {agent_id} started on {task_id} ({task_title})")
+                }
+            }
 
             EventKind::AgentOutput {
                 agent_id,
@@ -588,6 +600,44 @@ mod tests {
             parsed.kind,
             EventKind::AgentFinished { success: true, .. }
         ));
+    }
+
+    #[test]
+    fn agent_started_includes_task_title() {
+        let event = PipelineEvent::new(EventKind::AgentStarted {
+            agent_id: AgentId("agent-1-loom-TASK-0001".into()),
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            task_title: "Fix agent activity cards".into(),
+        });
+        let s = event.to_string();
+        assert!(s.contains("TASK-0001"));
+        assert!(s.contains("Fix agent activity cards"));
+
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("task_title"));
+        assert!(json.contains("Fix agent activity cards"));
+
+        let parsed: PipelineEvent = serde_json::from_str(&json).unwrap();
+        match &parsed.kind {
+            EventKind::AgentStarted { task_title, .. } => {
+                assert_eq!(task_title, "Fix agent activity cards");
+            }
+            _ => panic!("expected AgentStarted"),
+        }
+    }
+
+    #[test]
+    fn agent_started_backward_compat_no_title() {
+        // Verify deserialization works when task_title is missing (backward compat)
+        let json = r#"{"timestamp":"2026-02-18T00:00:00Z","kind":{"AgentStarted":{"agent_id":"agent-1","task_id":1,"repo":"loom"}}}"#;
+        let parsed: PipelineEvent = serde_json::from_str(json).unwrap();
+        match &parsed.kind {
+            EventKind::AgentStarted { task_title, .. } => {
+                assert!(task_title.is_empty());
+            }
+            _ => panic!("expected AgentStarted"),
+        }
     }
 
     #[test]

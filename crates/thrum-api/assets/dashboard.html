@@ -253,6 +253,9 @@
             ensureAgent(d.agent_id, d.task_id, d.repo);
             agents[d.agent_id].stage = 'implementing';
             agents[d.agent_id].started = event.timestamp;
+            if (d.task_title) {
+                agents[d.agent_id].task_title = d.task_title;
+            }
             renderAgentCard(d.agent_id);
             appendLog('info', d.agent_id + ' started on ' + d.task_id);
         }
@@ -267,7 +270,9 @@
             ensureAgent(d.agent_id, d.task_id);
             agents[d.agent_id].stage = d.success ? 'finished' : 'failed';
             agents[d.agent_id].elapsed = d.elapsed_secs;
+            agents[d.agent_id].finished_at = Date.now();
             renderAgentCard(d.agent_id);
+            scheduleCollapse(d.agent_id);
             var status = d.success ? 'OK' : 'FAIL';
             appendLog(d.success ? 'info' : 'error',
                 d.agent_id + ' finished (' + status + ', ' + d.elapsed_secs.toFixed(1) + 's)');
@@ -369,13 +374,16 @@
             agents[agentId] = {
                 agent_id: agentId,
                 task_id: taskId || '?',
+                task_title: '',
                 repo: repo || '?',
                 stage: 'starting',
                 log: [],
                 files: null,
                 diff: null,
                 elapsed: null,
-                started: null
+                started: null,
+                finished_at: null,
+                collapse_timer: null
             };
             var placeholder = document.getElementById('no-agents');
             if (placeholder) placeholder.remove();
@@ -401,6 +409,54 @@
         }
     }
 
+    // ── Auto-collapse & elapsed helpers ─────────────────────────
+    var COLLAPSE_DELAY_MS = 60000;
+
+    function scheduleCollapse(agentId) {
+        var a = agents[agentId];
+        if (!a) return;
+        if (a.collapse_timer) clearTimeout(a.collapse_timer);
+        a.collapse_timer = setTimeout(function() {
+            var cardId = 'agent-' + cssId(agentId);
+            var card = document.getElementById(cardId);
+            if (card) card.classList.add('agent-card-collapsed');
+        }, COLLAPSE_DELAY_MS);
+    }
+
+    function formatElapsed(startTimestamp) {
+        var start = new Date(startTimestamp).getTime();
+        var now = Date.now();
+        var secs = Math.floor((now - start) / 1000);
+        if (secs < 60) return secs + 's';
+        var mins = Math.floor(secs / 60);
+        var remSecs = secs % 60;
+        if (mins < 60) return mins + 'm ' + remSecs + 's';
+        var hrs = Math.floor(mins / 60);
+        var remMins = mins % 60;
+        return hrs + 'h ' + remMins + 'm';
+    }
+
+    function taskIdNumber(taskId) {
+        if (!taskId) return null;
+        var s = String(taskId);
+        var match = s.match(/TASK-0*(\d+)/i);
+        if (match) return parseInt(match[1], 10);
+        var n = parseInt(s, 10);
+        return isNaN(n) ? null : n;
+    }
+
+    // Tick elapsed timers every second
+    setInterval(function() {
+        for (var aid in agents) {
+            var a = agents[aid];
+            if (a.started && !a.finished_at) {
+                var cardId = 'agent-' + cssId(aid);
+                var el = document.getElementById(cardId + '-elapsed');
+                if (el) el.textContent = formatElapsed(a.started);
+            }
+        }
+    }, 1000);
+
     // ── Agent Card Rendering ────────────────────────────────────
     function renderAgentCard(agentId) {
         var a = agents[agentId];
@@ -415,35 +471,47 @@
             grid.appendChild(card);
         }
 
+        var isCollapsed = card.classList.contains('agent-card-collapsed');
         card.textContent = '';
+        card.className = 'agent-card';
+        if (isCollapsed) card.classList.add('agent-card-collapsed');
+
         var stageClass = stageToClass(a.stage);
 
-        // Header
+        // Header with link to task detail
         var header = document.createElement('div');
         header.className = 'agent-header';
-        var title = document.createElement('div');
-        title.className = 'agent-title';
-        title.textContent = a.task_id;
+        var titleId = taskIdNumber(a.task_id);
+        var titleLink = document.createElement('a');
+        titleLink.className = 'agent-title';
+        titleLink.href = titleId !== null ? '/dashboard/tasks/' + titleId + '/review' : '#';
+        var titleText = String(a.task_id);
+        if (a.task_title) titleText += ': ' + a.task_title;
+        titleLink.textContent = titleText;
+        titleLink.title = titleText;
         var badge = document.createElement('span');
         badge.className = 'agent-badge ' + stageClass;
         badge.textContent = a.stage;
-        header.appendChild(title);
+        header.appendChild(titleLink);
         header.appendChild(badge);
         card.appendChild(header);
 
-        // Meta
+        // Meta: repo + elapsed timer
         var meta = document.createElement('div');
         meta.className = 'agent-meta';
         var repo = document.createElement('span');
         repo.className = 'agent-repo';
         repo.textContent = a.repo;
         meta.appendChild(repo);
-        if (a.elapsed) {
-            var elapsed = document.createElement('span');
-            elapsed.className = 'agent-elapsed';
+        var elapsed = document.createElement('span');
+        elapsed.className = 'agent-elapsed';
+        elapsed.id = cardId + '-elapsed';
+        if (a.finished_at && a.elapsed) {
             elapsed.textContent = a.elapsed.toFixed(1) + 's';
-            meta.appendChild(elapsed);
+        } else if (a.started) {
+            elapsed.textContent = formatElapsed(a.started);
         }
+        meta.appendChild(elapsed);
         card.appendChild(meta);
 
         // File stats

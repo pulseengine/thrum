@@ -82,6 +82,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: "Test task".into(),
         });
 
         let event = rx.recv().await.unwrap();

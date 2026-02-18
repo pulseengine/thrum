@@ -98,12 +98,13 @@ impl WatchApp {
                 agent_id,
                 task_id,
                 repo,
+                task_title,
             } => {
                 let key = agent_id.0.clone();
                 let panel = AgentPanel {
                     agent_id: agent_id.clone(),
                     task_id: task_id.clone(),
-                    task_title: String::new(),
+                    task_title: task_title.clone(),
                     repo: repo.to_string(),
                     stage: "implementing".into(),
                     last_tool: String::new(),
@@ -926,6 +927,7 @@ mod tests {
             agent_id: AgentId("agent-1-loom-TASK-0001".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         });
         app.handle_event(&event);
 
@@ -946,6 +948,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::AgentOutput {
             agent_id: AgentId("agent-1".into()),
@@ -965,6 +968,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::AgentFinished {
             agent_id: AgentId("agent-1".into()),
@@ -985,6 +989,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::DiffUpdate {
             agent_id: AgentId("agent-1".into()),
@@ -1008,6 +1013,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::TaskStateChange {
             task_id: TaskId(1),
@@ -1041,6 +1047,7 @@ mod tests {
                 agent_id: AgentId(format!("agent-{i}")),
                 task_id: TaskId(i),
                 repo: RepoName::new("loom"),
+                task_title: String::new(),
             }));
         }
 
@@ -1063,11 +1070,13 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::AgentStarted {
             agent_id: AgentId("agent-2".into()),
             task_id: TaskId(2),
             repo: RepoName::new("synth"),
+            task_title: String::new(),
         }));
 
         assert_eq!(app.active_agent_count(), 2);
@@ -1101,6 +1110,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::FileChanged {
             agent_id: AgentId("agent-1".into()),
@@ -1125,6 +1135,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
         app.handle_event(&make_event(EventKind::GateStarted {
             task_id: TaskId(1),
@@ -1158,6 +1169,7 @@ mod tests {
             agent_id: AgentId("agent-1".into()),
             task_id: TaskId(1),
             repo: RepoName::new("loom"),
+            task_title: String::new(),
         }));
 
         // Push 6000 lines
@@ -1173,5 +1185,120 @@ mod tests {
         let panel = app.agents.get("agent-1").unwrap();
         // Should have been trimmed (5000 cap minus 1000 drain = ~4000-5000 range)
         assert!(panel.log_lines.len() <= 5001);
+    }
+
+    #[test]
+    fn agent_started_captures_task_title() {
+        let mut app = WatchApp::new();
+        app.handle_event(&make_event(EventKind::AgentStarted {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(42),
+            repo: RepoName::new("loom"),
+            task_title: "Fix agent activity cards".into(),
+        }));
+
+        let panel = app.agents.get("agent-1").unwrap();
+        assert_eq!(panel.task_title, "Fix agent activity cards");
+        assert_eq!(panel.task_id, TaskId(42));
+    }
+
+    #[test]
+    fn stage_progression_through_pipeline() {
+        let mut app = WatchApp::new();
+
+        // Agent starts -> implementing
+        app.handle_event(&make_event(EventKind::AgentStarted {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            task_title: "Test task".into(),
+        }));
+        assert_eq!(app.agents.get("agent-1").unwrap().stage, "implementing");
+
+        // Gate 1 starts -> Quality
+        app.handle_event(&make_event(EventKind::GateStarted {
+            task_id: TaskId(1),
+            level: GateLevel::Quality,
+        }));
+        assert!(app.agents.get("agent-1").unwrap().stage.contains("Quality"));
+
+        // Task state changes -> reviewing
+        app.handle_event(&make_event(EventKind::TaskStateChange {
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            from: "gate1".into(),
+            to: "reviewing".into(),
+        }));
+        assert_eq!(app.agents.get("agent-1").unwrap().stage, "reviewing");
+
+        // Gate 2 starts -> Proof
+        app.handle_event(&make_event(EventKind::GateStarted {
+            task_id: TaskId(1),
+            level: GateLevel::Proof,
+        }));
+        assert!(app.agents.get("agent-1").unwrap().stage.contains("Proof"));
+
+        // Task state changes -> awaiting_approval
+        app.handle_event(&make_event(EventKind::TaskStateChange {
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            from: "gate2".into(),
+            to: "awaiting_approval".into(),
+        }));
+        assert_eq!(
+            app.agents.get("agent-1").unwrap().stage,
+            "awaiting_approval"
+        );
+
+        // Agent finishes
+        app.handle_event(&make_event(EventKind::AgentFinished {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(1),
+            success: true,
+            elapsed_secs: 120.0,
+        }));
+        assert!(app.agents.get("agent-1").unwrap().finished);
+        assert_eq!(app.agents.get("agent-1").unwrap().success, Some(true));
+    }
+
+    #[test]
+    fn agent_finished_records_elapsed() {
+        let mut app = WatchApp::new();
+        app.handle_event(&make_event(EventKind::AgentStarted {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            task_title: String::new(),
+        }));
+
+        // started_at is set to Instant::now() when AgentStarted arrives
+        let panel = app.agents.get("agent-1").unwrap();
+        assert!(!panel.finished);
+        // started_at should be very recent (within last second)
+        assert!(panel.started_at.elapsed().as_secs() < 2);
+
+        app.handle_event(&make_event(EventKind::AgentFinished {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(1),
+            success: true,
+            elapsed_secs: 55.5,
+        }));
+
+        let panel = app.agents.get("agent-1").unwrap();
+        assert!(panel.finished);
+    }
+
+    #[test]
+    fn empty_task_title_preserved() {
+        let mut app = WatchApp::new();
+        app.handle_event(&make_event(EventKind::AgentStarted {
+            agent_id: AgentId("agent-1".into()),
+            task_id: TaskId(1),
+            repo: RepoName::new("loom"),
+            task_title: String::new(),
+        }));
+
+        let panel = app.agents.get("agent-1").unwrap();
+        assert!(panel.task_title.is_empty());
     }
 }

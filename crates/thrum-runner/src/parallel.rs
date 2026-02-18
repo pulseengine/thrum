@@ -538,6 +538,7 @@ async fn dispatch_batch(
                 agent_id: agent_id.clone(),
                 task_id: task.id.clone(),
                 repo: task.repo.clone(),
+                task_title: task.title.clone(),
             });
 
             let ctx = Arc::clone(ctx);
