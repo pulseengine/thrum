@@ -466,10 +466,20 @@ pub fn write_seatbelt_profile(work_dir: &Path, scratch_dir: &Path) -> Result<Pat
         ));
     }
     if let Some(d) = &git_common_dir {
-        git_rules.push_str(&format!(
-            "    ;; Git common dir (shared objects, refs, packed-refs)\n    (subpath \"{}\")\n",
-            d.display()
-        ));
+        // Grant write access only to the specific subdirectories agents need,
+        // NOT the entire .git/ directory. This prevents agents from modifying
+        // .git/config (which can set core.bare=true and break the repo).
+        for subdir in &["objects", "refs", "info", "logs"] {
+            git_rules.push_str(&format!(
+                "    ;; Git shared {subdir}\n    (subpath \"{}/{}\")\n",
+                d.display(),
+                subdir
+            ));
+        }
+        // Agents also need to write packed-refs and shallow (top-level files).
+        for file in &["packed-refs", "shallow", "FETCH_HEAD"] {
+            git_rules.push_str(&format!("    (literal \"{}/{}\")\n", d.display(), file));
+        }
     }
     let git_worktrees_rule = git_rules;
 
