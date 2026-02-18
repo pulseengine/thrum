@@ -2009,9 +2009,17 @@ pub mod pipeline {
         task.updated_at = Utc::now();
         task_store.update(&task)?;
 
-        let original_desc = task.description.clone();
+        // Only keep the ORIGINAL description (before any retry blocks were appended).
+        // Accumulating retry context across 10+ retries makes prompts enormous and
+        // causes agents to time out before writing any code.
+        let base_desc = task
+            .description
+            .split("\n\n---\n**RETRY ")
+            .next()
+            .unwrap_or(&task.description)
+            .to_string();
         task.description = format!(
-            "{original_desc}\n\n---\n**RETRY {}/{} [strategy: {}]** — Previous attempt failed:\n\
+            "{base_desc}\n\n---\n**RETRY {}/{} [strategy: {}]** — Previous attempt failed:\n\
              {feedback}{failure_memories}{convergence_prompt}",
             task.retry_count,
             MAX_RETRIES,
