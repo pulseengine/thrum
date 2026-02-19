@@ -36,7 +36,9 @@ impl GitRepo {
     /// Create a new branch from the current HEAD.
     pub fn create_branch(&self, name: &str) -> Result<()> {
         let head_commit = self.repo.head()?.peel_to_commit()?;
-        self.repo.branch(name, &head_commit, false)?;
+        // force=true: if the branch already exists (e.g. from a previous run
+        // that was killed), reset it to current HEAD instead of failing.
+        self.repo.branch(name, &head_commit, true)?;
         // Checkout the new branch
         let refname = format!("refs/heads/{name}");
         let obj = self.repo.revparse_single(&refname)?;
