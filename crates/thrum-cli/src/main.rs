@@ -1657,7 +1657,10 @@ fn cmd_task(db: &redb::Database, action: TaskAction, trace_dir: &Path) -> Result
                 .context(format!("task {id} not found"))?;
 
             task.status = match status.as_str() {
-                "pending" => TaskStatus::Pending,
+                "pending" => {
+                    task.retry_count = 0;
+                    TaskStatus::Pending
+                }
                 "merged" => TaskStatus::Merged {
                     commit_sha: "manually-set".into(),
                 },

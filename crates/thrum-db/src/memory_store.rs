@@ -123,6 +123,38 @@ impl<'a> MemoryStore<'a> {
         Ok(entries)
     }
 
+    /// Query error-category memories for a specific task, sorted by relevance descending.
+    ///
+    /// Unlike `query_errors_for_repo`, this only returns errors from the given task,
+    /// preventing cross-task contamination where error context from unrelated tasks
+    /// confuses the agent on retry.
+    pub fn query_errors_for_task(
+        &self,
+        task_id: &thrum_core::task::TaskId,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(MEMORY_TABLE)?;
+        let mut entries = Vec::new();
+
+        let iter = table.iter()?;
+        for item in iter {
+            let (_, value) = item?;
+            let entry: MemoryEntry = serde_json::from_str(value.value())?;
+            if entry.task_id == *task_id && entry.category.is_error() {
+                entries.push(entry);
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.relevance_score
+                .partial_cmp(&a.relevance_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
     /// Touch a list of memory entries (bump access_count and last_accessed).
     ///
     /// Called after querying memories for prompt injection so that frequently

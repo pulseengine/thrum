@@ -2137,13 +2137,12 @@ pub mod pipeline {
             }
         }
 
-        // Query failure-specific memories for context-aware retries.
-        // These are error-category memories from the same repo, surfacing
-        // patterns like "cargo fmt failed" or "proof obligation missing"
-        // that help the agent avoid repeating past mistakes.
+        // Query failure-specific memories for THIS task only.
+        // Previously this queried all errors for the entire repo, which
+        // injected error context from unrelated tasks and confused agents.
         let failure_memories = {
             let memory_store = thrum_db::memory_store::MemoryStore::new(task_store.db());
-            match memory_store.query_errors_for_repo(&task.repo, 5) {
+            match memory_store.query_errors_for_task(&task.id, 5) {
                 Ok(memories) if !memories.is_empty() => {
                     // Touch accessed memories to maintain their relevance
                     let ids: Vec<_> = memories.iter().map(|m| m.id.clone()).collect();
