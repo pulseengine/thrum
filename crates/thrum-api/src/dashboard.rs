@@ -34,6 +34,7 @@ const REVIEW_HTML: &str = include_str!("../assets/review.html");
 const REVIEW_CSS: &str = include_str!("../assets/review.css");
 const HELP_HTML: &str = include_str!("../assets/help.html");
 const HELP_CSS: &str = include_str!("../assets/help.css");
+const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 
 // ─── Router ─────────────────────────────────────────────────────────────
 
@@ -50,6 +51,7 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
         .route("/dashboard/assets/live.css", get(live_stylesheet))
         .route("/dashboard/assets/review.css", get(review_stylesheet))
         .route("/dashboard/assets/help.css", get(help_stylesheet))
+        .route("/dashboard/assets/favicon.svg", get(favicon))
         .route("/dashboard/partials/status", get(status_partial))
         .route("/dashboard/partials/tasks", get(tasks_partial))
         .route("/dashboard/partials/activity", get(activity_partial))
@@ -125,6 +127,15 @@ async fn help_stylesheet() -> Response {
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         HELP_CSS,
+    )
+        .into_response()
+}
+
+async fn favicon() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        FAVICON_SVG,
     )
         .into_response()
 }

@@ -98,7 +98,7 @@ type = "agent"
 command = "claude"
 prompt_args = ["-p", "{prompt}", "--output-format", "json"]
 model = "claude-opus-4-6"
-timeout_secs = 1200
+timeout_secs = 2400
 enabled = true
 
 # Uncomment to add OpenCode as an alternative agent:
@@ -154,7 +154,7 @@ enabled = true
 backend = "opus"
 prompt_template = "agents/implementer.md"
 budget_usd = 6.0
-timeout_secs = 1200
+timeout_secs = 2400
 
 [roles.reviewer]
 backend = "sonnet"

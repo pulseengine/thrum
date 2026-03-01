@@ -70,6 +70,7 @@ pub async fn run_cmd_with_sandbox_tracked(
             .arg(cmd)
             .current_dir(cwd)
             .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -80,6 +81,7 @@ pub async fn run_cmd_with_sandbox_tracked(
             .arg(cmd)
             .current_dir(cwd)
             .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -171,6 +173,7 @@ pub async fn run_cmd_streaming_tracked(
         .current_dir(cwd)
         // Allow Claude CLI subprocess to run inside a parent Claude session.
         .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
