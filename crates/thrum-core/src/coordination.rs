@@ -48,18 +48,13 @@ impl SharedMemoryEntry {
 // ---------------------------------------------------------------------------
 
 /// Policy for resolving file conflicts between concurrent agents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConflictPolicy {
     /// Emit an event but let both agents continue (optimistic).
+    #[default]
     WarnAndContinue,
     /// Serialize the later agent's work (acquire a lock, wait for first to finish).
     Serialize,
-}
-
-impl Default for ConflictPolicy {
-    fn default() -> Self {
-        Self::WarnAndContinue
-    }
 }
 
 /// A detected file conflict between two concurrent agents.
