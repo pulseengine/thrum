@@ -18,6 +18,7 @@ use std::sync::Arc;
 use thrum_core::repo::ReposConfig;
 use thrum_core::task::{CheckResult, GateReport, TaskId, TaskStatus};
 use thrum_core::telemetry::{TraceFilter, TraceReader};
+use thrum_core::trust::{RiskLevel, TrustAssessment};
 use thrum_db::budget_store::BudgetStore;
 use thrum_db::memory_store::MemoryStore;
 use thrum_db::task_store::TaskStore;
@@ -230,6 +231,11 @@ async fn review_page(
          <div class=\"diff-empty\">Loading diff...</div>\
          </div></div></div>",
     );
+
+    // ── Trust Assessment
+    if let Some(ref trust) = summary.trust_assessment {
+        render_trust_assessment(&mut content, trust);
+    }
 
     // ── Gate Reports
     render_gate_reports_section(&mut content, &summary.gate1_report, &summary.gate2_report);
@@ -543,6 +549,67 @@ fn render_reviewer_section(buf: &mut String, reviewer_output: &str) {
     }
 
     buf.push_str("</div></div>");
+}
+
+/// Render trust assessment section for the review page.
+fn render_trust_assessment(buf: &mut String, assessment: &TrustAssessment) {
+    let risk_class = risk_css_class(assessment.overall_risk);
+    let risk_label = assessment.overall_risk.to_string();
+
+    let _ = write!(
+        buf,
+        "<div class=\"review-section trust-section\">\
+         <div class=\"section-header\">\
+         <h3>Trust Boundary Assessment</h3>\
+         <span class=\"badge-trust {risk_class}\">{risk_label}</span>\
+         </div><div class=\"section-body\">",
+    );
+
+    if assessment.requires_human_review {
+        let _ = write!(
+            buf,
+            "<div class=\"trust-warning\">\
+             &#x26A0; High-risk files changed — manual review required. \
+             This task cannot be batch-approved.</div>",
+        );
+    }
+    if assessment.triggers_security_checks {
+        let _ = write!(
+            buf,
+            "<div class=\"trust-info\">\
+             &#x1F50D; Security-sensitive files changed — extra security checks triggered.</div>",
+        );
+    }
+
+    if !assessment.file_risks.is_empty() {
+        let _ = write!(
+            buf,
+            "<table class=\"trust-file-table\">\
+             <thead><tr><th>File</th><th>Risk</th></tr></thead><tbody>",
+        );
+        for (file, risk) in &assessment.file_risks {
+            let cls = risk_css_class(*risk);
+            let file_esc = escape_html(file);
+            let _ = write!(
+                buf,
+                "<tr><td><code>{file_esc}</code></td>\
+                 <td><span class=\"badge-trust {cls}\">{risk}</span></td></tr>",
+            );
+        }
+        let _ = write!(buf, "</tbody></table>");
+    }
+
+    let _ = write!(buf, "</div></div>");
+}
+
+/// CSS class for a risk level.
+fn risk_css_class(level: RiskLevel) -> &'static str {
+    match level {
+        RiskLevel::HighRisk => "risk-high",
+        RiskLevel::SecuritySensitive => "risk-security",
+        RiskLevel::Standard => "risk-standard",
+        RiskLevel::AutoOk => "risk-auto-ok",
+    }
 }
 
 /// Render gate reports section with expandable check details.
@@ -1006,6 +1073,33 @@ async fn task_detail_partial(
         escape_html(&task.description),
     );
 
+    // Show trust boundary risk badge if available
+    if let TaskStatus::AwaitingApproval { ref summary } = task.status
+        && let Some(ref assessment) = summary.trust_assessment
+    {
+        let cls = risk_css_class(assessment.overall_risk);
+        let risk_label = assessment.overall_risk.to_string();
+        let _ = write!(
+            html,
+            "<div style=\"margin:8px 0;\">\
+             <span class=\"badge-trust {cls}\" \
+             title=\"Trust boundary: {risk_label}\">{risk_label}</span>",
+        );
+        if assessment.requires_human_review {
+            html.push_str(
+                " <span style=\"font-size:11px;color:#ef4444;\"\
+                 >&#x26a0; requires human review</span>",
+            );
+        }
+        if assessment.triggers_security_checks {
+            html.push_str(
+                " <span style=\"font-size:11px;color:#f59e0b;\"\
+                 >&#x1f50d; security checks triggered</span>",
+            );
+        }
+        html.push_str("</div>");
+    }
+
     // Show verification-tagged criteria with status icons and progress bar
     if !task.tagged_criteria.is_empty() {
         let report = thrum_core::verification::VerificationReport::from_criteria(
@@ -1149,10 +1243,22 @@ async fn task_detail_partial(
 
 // ─── Actions ────────────────────────────────────────────────────────────
 
+#[derive(serde::Deserialize, Default)]
+struct ApproveQuery {
+    /// When true, bypass the high-risk trust boundary warning.
+    /// The human operator has explicitly reviewed the diff.
+    #[serde(default)]
+    force: Option<bool>,
+}
+
 /// Approve a task and return a success message (or updated row for dashboard).
+///
+/// If the task's trust assessment indicates high-risk files were changed,
+/// approval requires explicit acknowledgment via `?force=true`.
 async fn approve_action(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<i64>,
+    axum::extract::Query(query): axum::extract::Query<ApproveQuery>,
 ) -> Result<Html<String>, DashboardError> {
     let db = state.db();
     let store = TaskStore::new(db);
@@ -1166,6 +1272,33 @@ async fn approve_action(
             "task {} is '{}', not awaiting approval",
             id,
             task.status.label()
+        )));
+    }
+
+    // Block auto-approval for high-risk files unless explicitly forced
+    if !query.force.unwrap_or(false)
+        && let TaskStatus::AwaitingApproval { ref summary } = task.status
+        && let Some(ref assessment) = summary.trust_assessment
+        && assessment.requires_human_review
+    {
+        let high_risk_files: Vec<&str> = assessment
+            .file_risks
+            .iter()
+            .filter(|(_, r)| *r == thrum_core::trust::RiskLevel::HighRisk)
+            .map(|(f, _)| f.as_str())
+            .collect();
+        return Ok(Html(format!(
+            "<div class=\"action-result warning\">\
+             <strong>&#x26a0; HIGH-RISK files changed</strong> — \
+             this task touches trust-boundary files that require careful human review: \
+             <code>{}</code>. \
+             <br>Please review the diff thoroughly before approving. \
+             <button class=\"btn btn-approve btn-sm\" \
+             hx-post=\"/dashboard/tasks/{id}/approve?force=true\" \
+             hx-target=\"#action-result\" \
+             hx-swap=\"innerHTML\">I have reviewed — Approve</button>\
+             </div>",
+            high_risk_files.join("</code>, <code>"),
         )));
     }
 
@@ -1433,11 +1566,23 @@ async fn bulk_approve_action(
     let store = TaskStore::new(db);
     let mut approved = 0u32;
     let mut skipped = 0u32;
+    let mut high_risk_blocked = Vec::new();
     for id_str in &form.task_ids {
         if let Ok(id) = id_str.parse::<i64>() {
             if let Ok(Some(mut task)) = store.get(&TaskId(id))
                 && task.status.needs_human()
             {
+                // Block high-risk tasks from bulk approval — require individual review
+                if let TaskStatus::AwaitingApproval { ref summary } = task.status
+                    && summary
+                        .trust_assessment
+                        .as_ref()
+                        .is_some_and(|ta| ta.requires_human_review)
+                {
+                    high_risk_blocked.push(format!("TASK-{id:04}"));
+                    skipped += 1;
+                    continue;
+                }
                 task.status = TaskStatus::Approved;
                 task.updated_at = Utc::now();
                 if store.update(&task).is_ok() {
@@ -1448,9 +1593,15 @@ async fn bulk_approve_action(
             skipped += 1;
         }
     }
+    let mut msg = format!("Approved {approved} tasks, skipped {skipped}");
+    if !high_risk_blocked.is_empty() {
+        msg.push_str(&format!(
+            ". &#x26a0; {} blocked (high-risk files — review individually)",
+            high_risk_blocked.join(", ")
+        ));
+    }
     Ok(Html(format!(
-        "<div class=\"action-result success\">\
-         Approved {approved} tasks, skipped {skipped}</div>"
+        "<div class=\"action-result success\">{msg}</div>"
     )))
 }
 
@@ -2055,6 +2206,17 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
             dep_ids.join(", "),
             task.depends_on.len()
         )
+    // Trust badge for tasks with trust assessment
+    let trust_badge = if let TaskStatus::AwaitingApproval { ref summary } = task.status {
+        if let Some(ref ta) = summary.trust_assessment {
+            let cls = risk_css_class(ta.overall_risk);
+            format!(
+                "<span class=\"badge-trust {cls}\">{}</span>",
+                ta.overall_risk
+            )
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -2070,12 +2232,14 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
     };
 
     let badge_tip = escape_html(&status_tooltip_string(&task.status));
+    let badge_tip = status_tooltip(&task.status);
     let _ = write!(
         buf,
         "<tr id=\"task-row-{id}\" class=\"task-row\">\
          <td class=\"task-id\">TASK-{id:04}</td>\
          <td>{repo}</td>\
          <td>{title}{dep_info}{batch_info}</td>\
+         <td>{title}{trust_badge}</td>\
          <td><span class=\"badge badge-{label}\" title=\"{badge_tip}\">{label}</span></td>\
          <td><div class=\"timeline\">{timeline}</div></td>\
          <td><span class=\"{retry_class}\" title=\"{retries} of {max_retries} retries used\">\

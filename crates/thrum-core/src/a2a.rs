@@ -465,6 +465,7 @@ mod tests {
                     reviewer_output: String::new(),
                     gate1_report: test_report(),
                     gate2_report: None,
+                    trust_assessment: None,
                 },
             },
             TaskStatus::Approved,

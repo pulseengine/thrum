@@ -1,5 +1,6 @@
 use crate::dependency::{BatchBarrier, TaskDependency};
 use crate::spec::Spec;
+use crate::trust::TrustAssessment;
 use crate::verification::TaggedCriterion;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -149,6 +150,9 @@ pub struct CheckpointSummary {
     pub reviewer_output: String,
     pub gate1_report: GateReport,
     pub gate2_report: Option<GateReport>,
+    /// Trust boundary assessment for changed files.
+    #[serde(default)]
+    pub trust_assessment: Option<TrustAssessment>,
 }
 
 /// Task status as a state machine.
@@ -528,6 +532,7 @@ mod tests {
                         duration_secs: 0.0,
                     },
                     gate2_report: None,
+                    trust_assessment: None,
                 }
             }
             .needs_human()

@@ -1732,6 +1732,7 @@ mod tests {
                         duration_secs: 12.5,
                     },
                     gate2_report: None,
+                    trust_assessment: None,
                 },
             };
             store.update(&task).unwrap();

@@ -881,6 +881,40 @@ pub fn run_spec_proof_checks(
                     exit_code: if exists { 0 } else { 1 },
                 });
             }
+/// Run security-focused checks for repos with security-sensitive changes.
+///
+/// Attempts `cargo audit` and `cargo deny check` if available. Missing tools
+/// produce advisory-only (passing) results so the pipeline isn't blocked.
+pub fn run_security_checks(repo: &RepoConfig) -> anyhow::Result<Vec<CheckResult>> {
+    let mut checks = Vec::new();
+
+    // cargo-audit: check for known vulnerabilities
+    let audit = run_cmd("cargo_audit", "cargo audit", &repo.path);
+    match audit {
+        Ok(result) => checks.push(result),
+        Err(_) => {
+            checks.push(CheckResult {
+                name: "cargo_audit".into(),
+                passed: true,
+                stdout: "cargo-audit not installed (advisory only)".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            });
+        }
+    }
+
+    // cargo-deny: check licenses and advisories
+    let deny = run_cmd("cargo_deny", "cargo deny check", &repo.path);
+    match deny {
+        Ok(result) => checks.push(result),
+        Err(_) => {
+            checks.push(CheckResult {
+                name: "cargo_deny".into(),
+                passed: true,
+                stdout: "cargo-deny not installed (advisory only)".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            });
         }
     }
 

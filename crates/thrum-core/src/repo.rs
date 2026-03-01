@@ -1,5 +1,6 @@
 use crate::sync::SyncConfig;
 use crate::task::{AsilLevel, RepoName};
+use crate::trust::TrustConfig;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -52,6 +53,9 @@ pub struct RepoConfig {
     /// Only used when `"cargo_mutants"` is in the `checks` list.
     #[serde(default)]
     pub mutants: Option<MutantsConfig>,
+    /// Trust boundary configuration for file-level risk classification.
+    #[serde(default)]
+    pub trust: Option<TrustConfig>,
 }
 
 pub fn default_checks() -> Vec<String> {
@@ -98,6 +102,7 @@ impl Default for MutantsConfig {
         }
     }
 }
+
 
 /// CI integration configuration for a repository.
 ///
@@ -210,6 +215,7 @@ mod tests {
             ci: None,
             checks: default_checks(),
             mutants: None,
+            trust: None,
         }
     }
 
@@ -337,6 +343,12 @@ mod tests {
         assert_eq!(
             config.checks,
             vec!["cargo_fmt", "cargo_clippy", "cargo_test"]
+    #[test]
+    fn repo_config_trust_opt_in() {
+        let config = test_repo_config();
+        assert!(
+            config.trust.is_none(),
+            "Trust should be opt-in (None when not specified)"
         );
     }
 
@@ -345,6 +357,10 @@ mod tests {
         let toml_str = r#"
             name = "myrepo"
             path = "/tmp/myrepo"
+    fn repo_config_trust_from_toml() {
+        let toml_str = r#"
+            name = "my-project"
+            path = "/tmp/project"
             build_cmd = "cargo build"
             test_cmd = "cargo test"
             lint_cmd = "cargo clippy"
@@ -362,6 +378,25 @@ mod tests {
         let toml_str = r#"
             name = "myrepo"
             path = "/tmp/myrepo"
+
+            [trust]
+            high_risk = ["src/crypto/**", "Cargo.lock"]
+            security_sensitive = ["Cargo.toml", "build.rs"]
+            auto_ok = ["docs/**", "*.md"]
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        let trust = config.trust.expect("trust config should parse");
+        assert_eq!(trust.high_risk.len(), 2);
+        assert_eq!(trust.security_sensitive.len(), 2);
+        assert_eq!(trust.auto_ok.len(), 2);
+    }
+
+    #[test]
+    fn repo_config_trust_partial_from_toml() {
+        // Only high_risk specified — others default to empty
+        let toml_str = r#"
+            name = "my-project"
+            path = "/tmp/project"
             build_cmd = "cargo build"
             test_cmd = "cargo test"
             lint_cmd = "cargo clippy"
@@ -420,5 +455,33 @@ mod tests {
         let overridden = config.with_work_dir(PathBuf::from("/worktree"));
         assert_eq!(overridden.checks.len(), 4);
         assert!(overridden.checks.contains(&"cargo_audit".to_string()));
+
+            [trust]
+            high_risk = ["*.lock"]
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        let trust = config.trust.expect("trust config should parse");
+        assert_eq!(trust.high_risk.len(), 1);
+        assert!(trust.security_sensitive.is_empty());
+        assert!(trust.auto_ok.is_empty());
+    }
+
+    #[test]
+    fn with_work_dir_preserves_trust_config() {
+        let mut config = test_repo_config();
+        config.trust = Some(TrustConfig {
+            high_risk: vec!["src/crypto/**".into()],
+            security_sensitive: vec!["Cargo.toml".into()],
+            auto_ok: vec!["docs/**".into()],
+        });
+        let overridden = config.with_work_dir(PathBuf::from("/worktree"));
+        assert!(
+            overridden.trust.is_some(),
+            "Trust config should be preserved in worktree"
+        );
+        let trust = overridden.trust.unwrap();
+        assert_eq!(trust.high_risk.len(), 1);
+        assert_eq!(trust.security_sensitive.len(), 1);
+        assert_eq!(trust.auto_ok.len(), 1);
     }
 }

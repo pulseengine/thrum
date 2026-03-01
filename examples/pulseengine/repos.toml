@@ -38,6 +38,14 @@ max_ci_retries = 3
 auto_merge = true
 merge_strategy = "squash"
 
+# Trust boundaries: classify files by risk to control approval flow.
+# high_risk files CANNOT be auto-approved; security_sensitive triggers
+# cargo-audit / cargo-deny; auto_ok files can be fast-path approved.
+[repo.trust]
+high_risk = ["cranelift/codegen/src/isle/**", "cranelift/codegen/src/isa/**"]
+security_sensitive = ["Cargo.toml", "Cargo.lock", "build.rs", ".github/**"]
+auto_ok = ["docs/**", "*.md", "tests/**"]
+
 [[repo]]
 name = "Meld"
 path = "/Users/r/git/unkown-project"
@@ -47,6 +55,11 @@ lint_cmd = "cargo clippy -- -D warnings"
 fmt_cmd = "cargo fmt -- --check"
 proofs_cmd = "bazel build //proofs:all_proofs"
 claude_md = "/Users/r/git/unkown-project/CLAUDE.md"
+
+[repo.trust]
+high_risk = ["src/fuser/**", "src/linker/**"]
+security_sensitive = ["Cargo.toml", "Cargo.lock"]
+auto_ok = ["docs/**", "*.md"]
 
 [[repo]]
 name = "Synth"
@@ -58,3 +71,8 @@ fmt_cmd = "cargo fmt -- --check"
 verify_cmd = "cargo test --release -- z3"
 claude_md = "/Users/r/git/Synth/CLAUDE.md"
 safety_target = "AsilD"
+
+[repo.trust]
+high_risk = ["src/codegen/**", "src/safety/**"]
+security_sensitive = ["Cargo.toml", "Cargo.lock", "build.rs"]
+auto_ok = ["docs/**", "*.md", "benches/**"]

@@ -22,4 +22,5 @@ pub mod sync;
 pub mod task;
 pub mod telemetry;
 pub mod traceability;
+pub mod trust;
 pub mod verification;

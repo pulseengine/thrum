@@ -30,3 +30,10 @@ fmt_cmd = "cargo fmt -- --check"
 # max_ci_retries = 3
 # auto_merge = true
 # merge_strategy = "squash"
+
+# Trust boundaries (opt-in). Classify files by risk level to control
+# auto-approval and trigger extra security checks.
+# [repo.trust]
+# high_risk = ["src/crypto/**", "src/auth/**", "Cargo.lock"]
+# security_sensitive = ["Cargo.toml", "build.rs", ".github/**"]
+# auto_ok = ["docs/**", "*.md", "tests/**"]

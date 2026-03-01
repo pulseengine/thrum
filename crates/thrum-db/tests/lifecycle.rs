@@ -90,6 +90,7 @@ fn happy_path_lifecycle() {
         reviewer_output: "LGTM".into(),
         gate1_report: gate1,
         gate2_report: Some(gate2),
+        trust_assessment: None,
     };
     task.status = TaskStatus::AwaitingApproval { summary };
     task.updated_at = chrono::Utc::now();
@@ -225,6 +226,7 @@ fn rejection_path() {
         reviewer_output: "needs work".into(),
         gate1_report: passing_gate(GateLevel::Quality),
         gate2_report: None,
+        trust_assessment: None,
     };
     task.status = TaskStatus::AwaitingApproval { summary };
     tasks.update(&task).unwrap();
@@ -548,6 +550,7 @@ fn ci_config_opt_in() {
         ci: None,
         checks: thrum_core::repo::default_checks(),
         mutants: None,
+        trust: None,
     };
 
     // When ci is None, CI is disabled (opt-in)
@@ -688,4 +691,96 @@ fn spec_roundtrip() {
 
     assert!(fetched.spec.is_some());
     assert_eq!(fetched.spec.unwrap().title, "Add popcnt");
+}
+
+/// Trust assessment roundtrips through the database when stored in CheckpointSummary.
+#[test]
+fn trust_assessment_roundtrip() {
+    use thrum_core::trust::{RiskLevel, TrustConfig};
+
+    let db = test_db();
+    let tasks = TaskStore::new(&db);
+
+    let mut task = tasks
+        .insert(Task::new(
+            RepoName::new("loom"),
+            "Touch crypto files".into(),
+            "Changes to key derivation".into(),
+        ))
+        .unwrap();
+
+    // Build a trust assessment
+    let config = TrustConfig {
+        high_risk: vec!["src/crypto/**".into()],
+        security_sensitive: vec!["Cargo.toml".into()],
+        auto_ok: vec!["docs/**".into()],
+    };
+    let assessment = config.assess(&[
+        "src/crypto/aes.rs".into(),
+        "src/main.rs".into(),
+        "docs/readme.md".into(),
+    ]);
+
+    assert_eq!(assessment.overall_risk, RiskLevel::HighRisk);
+    assert!(assessment.requires_human_review);
+    assert!(assessment.triggers_security_checks);
+
+    // Store in CheckpointSummary
+    let summary = CheckpointSummary {
+        diff_summary: "3 files changed".into(),
+        reviewer_output: "LGTM".into(),
+        gate1_report: passing_gate(GateLevel::Quality),
+        gate2_report: None,
+        trust_assessment: Some(assessment.clone()),
+    };
+    task.status = TaskStatus::AwaitingApproval { summary };
+    task.updated_at = chrono::Utc::now();
+    tasks.update(&task).unwrap();
+
+    // Fetch and verify roundtrip
+    let fetched = tasks.get(&task.id).unwrap().unwrap();
+    if let TaskStatus::AwaitingApproval { ref summary } = fetched.status {
+        let ta = summary
+            .trust_assessment
+            .as_ref()
+            .expect("trust assessment should survive roundtrip");
+        assert_eq!(ta.overall_risk, RiskLevel::HighRisk);
+        assert!(ta.requires_human_review);
+        assert!(ta.triggers_security_checks);
+        assert_eq!(ta.file_risks.len(), 3);
+        assert_eq!(ta.file_risks[0].1, RiskLevel::HighRisk);
+        assert_eq!(ta.file_risks[1].1, RiskLevel::Standard);
+        assert_eq!(ta.file_risks[2].1, RiskLevel::AutoOk);
+    } else {
+        panic!("expected AwaitingApproval status");
+    }
+}
+
+/// High-risk trust assessment cannot be auto-approved (verifies the data model
+/// that the dashboard and CLI use to block approval).
+#[test]
+fn trust_assessment_blocks_approval_data_model() {
+    use thrum_core::trust::{RiskLevel, TrustConfig};
+
+    let config = TrustConfig {
+        high_risk: vec!["src/gate.rs".into(), "src/budget.rs".into()],
+        security_sensitive: vec!["src/api.rs".into()],
+        auto_ok: vec!["assets/*".into()],
+    };
+
+    // Case 1: Only auto-ok files → approval is fine
+    let safe = config.assess(&["assets/logo.png".into()]);
+    assert!(!safe.requires_human_review);
+    assert_eq!(safe.overall_risk, RiskLevel::AutoOk);
+
+    // Case 2: High-risk file → approval must be blocked
+    let risky = config.assess(&["src/gate.rs".into(), "assets/logo.png".into()]);
+    assert!(risky.requires_human_review);
+    assert_eq!(risky.overall_risk, RiskLevel::HighRisk);
+
+    // Case 3: Security-sensitive → extra checks but approval OK
+    let sensitive = config.assess(&["src/api.rs".into()]);
+    assert!(!sensitive.requires_human_review);
+    assert!(sensitive.triggers_security_checks);
+    assert_eq!(sensitive.overall_risk, RiskLevel::SecuritySensitive);
 }

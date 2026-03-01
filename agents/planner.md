@@ -77,6 +77,27 @@ a verification tag:
 ]
 ```
 
+## Trust Boundaries & Risk Assessment
+
+Repositories may have trust boundary configurations in `[repo.trust]` that classify
+files by risk level. When planning tasks, consider the trust implications:
+
+- **high_risk** files (e.g. `src/crypto/**`, `Cargo.lock`): Changes CANNOT be
+  auto-approved and must go through manual human review. Plan extra time.
+- **security_sensitive** files (e.g. `Cargo.toml`, `build.rs`, `.github/**`):
+  Changes trigger extra security checks (cargo-audit, cargo-deny). May add latency.
+- **auto_ok** files (e.g. `docs/**`, `*.md`): Safe for fast-path approval.
+
+When producing tasks, include a `risk_assessment` field if trust boundaries apply:
+```json
+{
+  "repo": "loom",
+  "title": "Update cryptographic key derivation",
+  "risk_assessment": "HIGH — touches src/crypto/** (trust:high_risk)",
+  "description": "..."
+}
+```
+
 ## Cross-Repo Awareness
 - Changes to shared types (Instruction/WasmOp enums) need coordinated tasks
 - wasmparser upgrades must be synced across all repos

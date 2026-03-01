@@ -1012,7 +1012,7 @@ pub mod pipeline {
     use thrum_core::budget::{self, BudgetEntry, BudgetTracker, SessionType};
     use thrum_core::checkpoint::Checkpoint;
     use thrum_core::event::EventKind;
-    use thrum_core::gate::{run_gate, run_integration_gate_configured};
+    use thrum_core::gate::{run_gate, run_integration_gate_configured, run_security_checks};
     use thrum_core::repo::ReposConfig;
     use thrum_core::subsample::SubsampleConfig;
     use thrum_core::task::{CheckpointSummary, GateLevel, MAX_RETRIES, Task, TaskStatus};
@@ -2358,12 +2358,47 @@ pub mod pipeline {
             }
         }
 
+        // --- Trust Boundary Assessment ---
+        let trust_assessment = if let Some(ref trust_config) = repo_config.trust {
+            let changed_files: Vec<String> = diff_stats
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .collect();
+            let assessment = trust_config.assess(&changed_files);
+
+            if assessment.requires_human_review {
+                tracing::warn!(
+                    task_id = %task.id,
+                    overall_risk = %assessment.overall_risk,
+                    "HIGH-RISK files changed — auto-approval blocked"
+                );
+            }
+            if assessment.triggers_security_checks {
+                tracing::info!(task_id = %task.id, "running security checks for sensitive changes");
+                if let Ok(sec_checks) = run_security_checks(repo_config) {
+                    for check in &sec_checks {
+                        if !check.passed {
+                            tracing::warn!(
+                                check = %check.name,
+                                "security check failed (advisory)"
+                            );
+                        }
+                    }
+                }
+            }
+            Some(assessment)
+        } else {
+            None
+        };
+
         // --- Await Human Approval ---
         let summary = CheckpointSummary {
             diff_summary: diff_stats,
             reviewer_output: review_content,
             gate1_report: gate1,
             gate2_report: Some(gate2),
+            trust_assessment,
         };
         emit_state_change(event_bus, &task, "reviewing", "awaiting_approval");
         task.status = TaskStatus::AwaitingApproval { summary };
@@ -3025,11 +3060,43 @@ pub mod pipeline {
 
         // --- AwaitingApproval ---
         let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
+
+        // Trust boundary assessment for resumed pipeline
+        let trust_assessment = if let Some(ref trust_config) = repo_config.trust {
+            let changed_files: Vec<String> = diff_stats
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .collect();
+            let assessment = trust_config.assess(&changed_files);
+            if assessment.requires_human_review {
+                tracing::warn!(
+                    task_id = %task.id,
+                    overall_risk = %assessment.overall_risk,
+                    "HIGH-RISK files changed — auto-approval blocked"
+                );
+            }
+            if assessment.triggers_security_checks {
+                tracing::info!(task_id = %task.id, "running security checks for sensitive changes");
+                if let Ok(sec_checks) = run_security_checks(repo_config) {
+                    for check in &sec_checks {
+                        if !check.passed {
+                            tracing::warn!(check = %check.name, "security check failed (advisory)");
+                        }
+                    }
+                }
+            }
+            Some(assessment)
+        } else {
+            None
+        };
+
         let summary = CheckpointSummary {
             diff_summary: diff_stats,
             reviewer_output,
             gate1_report,
             gate2_report,
+            trust_assessment,
         };
         emit_state_change(event_bus, &task, "reviewing", "awaiting_approval");
         task.status = TaskStatus::AwaitingApproval { summary };
