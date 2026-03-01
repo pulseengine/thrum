@@ -1106,7 +1106,13 @@ pub mod pipeline {
         );
 
         let git = GitRepo::open(&repo_config.path)?;
-        git.create_branch(&branch)?;
+        // When using a worktree, the branch was already created and checked
+        // out by create_branch_detached + git worktree add in the dispatch
+        // code. Calling create_branch here would fail because git refuses to
+        // force-update a branch that is the current HEAD of a worktree.
+        if work_dir.is_none() {
+            git.create_branch(&branch)?;
+        }
 
         let agent_file = agents_dir.join(format!("implementer_{}.md", task.repo));
         let system_prompt = load_agent_prompt(&agent_file, repo_config.claude_md.as_deref())
@@ -2255,9 +2261,14 @@ pub mod pipeline {
         task_store.update(&task)?;
         emit_state_change(event_bus, &task, &prev_status, "implementing (resumed)");
 
-        // Verify the branch still exists
+        // Verify the branch still exists.
+        // When using a worktree, the branch is already checked out there;
+        // calling create_branch would fail because git refuses to force-update
+        // a branch that is the current HEAD of a worktree.
         let git = GitRepo::open(&repo_config.path)?;
-        if let Err(e) = git.create_branch(&branch) {
+        if work_dir.is_none()
+            && let Err(e) = git.create_branch(&branch)
+        {
             tracing::debug!(
                 error = %e,
                 "branch already exists (expected for resume)"
