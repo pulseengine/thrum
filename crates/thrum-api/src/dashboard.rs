@@ -82,6 +82,7 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
             "/dashboard/partials/traceability",
             get(traceability_partial),
         )
+        .route("/dashboard/tasks/{id}/spec", post(update_spec_action))
         .route("/dashboard/a2a/send", post(a2a_send_action))
 }
 
@@ -1005,6 +1006,53 @@ async fn task_detail_partial(
         html.push_str("</ul>");
     }
 
+    // Show spec section (view + edit)
+    if let Some(ref spec) = task.spec {
+        let _ = write!(
+            html,
+            "<details style=\"margin:8px 0;\"><summary style=\"cursor:pointer;font-weight:600;\">\
+             📋 Structured Spec: {}</summary>\
+             <div style=\"margin:8px 0;font-size:12px;white-space:pre-wrap;background:var(--bg-secondary);\
+             padding:8px;border-radius:4px;max-height:300px;overflow-y:auto;\">{}</div>",
+            escape_html(&spec.title),
+            escape_html(&spec.to_markdown()),
+        );
+
+        // Inline edit form for spec (TOML)
+        let toml_content = spec.to_toml().unwrap_or_default();
+        let _ = write!(
+            html,
+            "<form hx-post=\"/dashboard/tasks/{}/spec\" hx-target=\"closest .task-detail\" \
+             hx-swap=\"outerHTML\" style=\"margin-top:8px;\">\
+             <textarea name=\"spec_toml\" rows=\"10\" \
+             style=\"width:100%;font-family:monospace;font-size:11px;background:var(--bg-secondary);\
+             color:var(--text-primary);border:1px solid var(--border-color);border-radius:4px;padding:4px;\">\
+             {}</textarea>\
+             <button type=\"submit\" style=\"margin-top:4px;\" class=\"btn btn-sm\">Update Spec</button>\
+             </form>",
+            task.id.0,
+            escape_html(&toml_content),
+        );
+        html.push_str("</details>");
+    } else {
+        // No spec — show form to add one
+        let _ = write!(
+            html,
+            "<details style=\"margin:8px 0;\"><summary style=\"cursor:pointer;font-size:12px;\
+             color:var(--text-muted);\">📋 Add Structured Spec</summary>\
+             <form hx-post=\"/dashboard/tasks/{}/spec\" hx-target=\"closest .task-detail\" \
+             hx-swap=\"outerHTML\" style=\"margin-top:8px;\">\
+             <textarea name=\"spec_toml\" rows=\"8\" placeholder='title = \"...\"\ncontext = \"...\"\n\n\
+             [[requirements]]\nid = \"REQ-001\"\ndescription = \"...\"\n\n[design]\napproach = \"...\"' \
+             style=\"width:100%;font-family:monospace;font-size:11px;background:var(--bg-secondary);\
+             color:var(--text-primary);border:1px solid var(--border-color);border-radius:4px;padding:4px;\">\
+             </textarea>\
+             <button type=\"submit\" style=\"margin-top:4px;\" class=\"btn btn-sm\">Set Spec</button>\
+             </form></details>",
+            task.id.0,
+        );
+    }
+
     html.push_str("</div>");
     Ok(Html(html))
 }
@@ -1146,6 +1194,60 @@ async fn edit_task_action(
     Ok(Html(format!(
         "<div class=\"action-result success\">TASK-{id:04} updated</div>"
     )))
+}
+
+#[derive(Deserialize)]
+struct UpdateSpecForm {
+    spec_toml: String,
+}
+
+/// Update a task's structured specification from TOML input.
+async fn update_spec_action(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+    Form(form): Form<UpdateSpecForm>,
+) -> Result<Html<String>, DashboardError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let mut task = store
+        .get(&TaskId(id))?
+        .ok_or_else(|| DashboardError(format!("task {id} not found")))?;
+
+    if form.spec_toml.trim().is_empty() {
+        // Clear the spec
+        task.spec = None;
+        task.updated_at = Utc::now();
+        store.update(&task)?;
+        return Ok(Html(format!(
+            "<div class=\"action-result success\">Spec cleared for TASK-{id:04}</div>"
+        )));
+    }
+
+    match thrum_core::spec::Spec::from_toml(&form.spec_toml) {
+        Ok(spec) => {
+            // Update acceptance criteria from spec
+            task.acceptance_criteria = spec.tagged_acceptance_criteria();
+            let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
+            task.tagged_criteria = audit.tagged_criteria;
+
+            // Use first spec requirement as requirement_id if not already set
+            if task.requirement_id.is_none() {
+                task.requirement_id = spec.requirements.first().map(|r| r.id.clone());
+            }
+
+            task.spec = Some(spec);
+            task.updated_at = Utc::now();
+            store.update(&task)?;
+
+            Ok(Html(format!(
+                "<div class=\"action-result success\">Spec updated for TASK-{id:04}</div>"
+            )))
+        }
+        Err(e) => Ok(Html(format!(
+            "<div class=\"action-result error\">Invalid TOML: {}</div>",
+            escape_html(&e.to_string())
+        ))),
+    }
 }
 
 #[derive(Deserialize)]

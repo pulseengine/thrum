@@ -20,8 +20,6 @@ use thrum_db::task_store::TaskStore;
 
 use crate::event_bus::EventBus;
 
-/// Create a git Command with cleaned environment.
-///
 
 /// Tracks accumulated merges for batched sync strategy.
 #[derive(Debug)]

@@ -765,6 +765,128 @@ fn maybe_subsample(
     }
 }
 
+/// Run spec compliance checks: verify that the implementation matches the spec.
+///
+/// Checks:
+/// 1. Affected files in spec match actual files changed
+/// 2. Proof obligation files exist
+///
+/// Returns a `CheckResult` that can be added to a gate report.
+pub fn run_spec_compliance_check(
+    spec: &crate::spec::Spec,
+    actual_files_changed: &[String],
+    repo_root: &std::path::Path,
+) -> CheckResult {
+    let issues = spec.verify_implementation(actual_files_changed, repo_root);
+
+    if issues.is_empty() {
+        return CheckResult {
+            name: "spec_compliance".into(),
+            passed: true,
+            stdout: "All spec compliance checks passed".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
+    }
+
+    let has_errors = issues
+        .iter()
+        .any(|i| i.severity == crate::spec::ComplianceSeverity::Error);
+
+    let mut stdout = String::new();
+    for issue in &issues {
+        stdout.push_str(&format!("{issue}\n"));
+    }
+
+    CheckResult {
+        name: "spec_compliance".into(),
+        passed: !has_errors,
+        stdout,
+        stderr: String::new(),
+        exit_code: if has_errors { 1 } else { 0 },
+    }
+}
+
+/// Run proof obligation checks from a spec.
+///
+/// For each proof obligation in the spec, runs the appropriate prover command
+/// if configured, or checks that the proof file exists at minimum.
+pub fn run_spec_proof_checks(
+    spec: &crate::spec::Spec,
+    repo: &RepoConfig,
+) -> anyhow::Result<Vec<CheckResult>> {
+    let mut checks = Vec::new();
+
+    for po in &spec.proof_obligations {
+        let prover_lower = po.prover.to_lowercase();
+
+        // Try to match proof obligation prover to repo commands
+        let check_name = format!("spec_proof_{}", prover_lower);
+
+        if prover_lower.contains("z3") {
+            if let Some(ref verify_cmd) = repo.verify_cmd {
+                checks.push(run_cmd(&check_name, verify_cmd, &repo.path)?);
+            } else if let Some(ref proof_file) = po.proof_file {
+                // No verify_cmd configured — check that the proof file at least exists
+                let exists = repo.path.join(proof_file).exists();
+                checks.push(CheckResult {
+                    name: check_name,
+                    passed: exists,
+                    stdout: if exists {
+                        format!("Proof file '{}' exists (no verify_cmd to run)", proof_file)
+                    } else {
+                        format!(
+                            "Proof file '{}' required by spec but does not exist",
+                            proof_file
+                        )
+                    },
+                    stderr: String::new(),
+                    exit_code: if exists { 0 } else { 1 },
+                });
+            }
+        } else if prover_lower.contains("rocq") || prover_lower.contains("coq") {
+            if let Some(ref proofs_cmd) = repo.proofs_cmd {
+                checks.push(run_cmd(&check_name, proofs_cmd, &repo.path)?);
+            } else if let Some(ref proof_file) = po.proof_file {
+                let exists = repo.path.join(proof_file).exists();
+                checks.push(CheckResult {
+                    name: check_name,
+                    passed: exists,
+                    stdout: if exists {
+                        format!("Proof file '{}' exists (no proofs_cmd to run)", proof_file)
+                    } else {
+                        format!(
+                            "Proof file '{}' required by spec but does not exist",
+                            proof_file
+                        )
+                    },
+                    stderr: String::new(),
+                    exit_code: if exists { 0 } else { 1 },
+                });
+            }
+        } else {
+            // Unknown prover — just check file existence
+            if let Some(ref proof_file) = po.proof_file {
+                let exists = repo.path.join(proof_file).exists();
+                checks.push(CheckResult {
+                    name: check_name,
+                    passed: exists,
+                    stdout: format!(
+                        "Prover '{}': proof file '{}' {}",
+                        po.prover,
+                        proof_file,
+                        if exists { "exists" } else { "missing" }
+                    ),
+                    stderr: String::new(),
+                    exit_code: if exists { 0 } else { 1 },
+                });
+            }
+        }
+    }
+
+    Ok(checks)
+}
+
 fn run_cmd(name: &str, cmd: &str, cwd: &std::path::Path) -> anyhow::Result<CheckResult> {
     let check_start = Instant::now();
     tracing::info!(name, cmd, ?cwd, "running gate check");
@@ -887,6 +1009,75 @@ mod tests {
         // Gate 2 uses gate2_ratio=1.0, so the command should pass through unmodified
         let result = maybe_subsample(original, Some(&config), Some(42), |c| c.gate2_ratio);
         assert_eq!(result, original);
+    }
+
+    #[test]
+    fn spec_compliance_check_passes_when_no_issues() {
+        let spec = crate::spec::Spec {
+            design: crate::spec::DesignSpec {
+                affected_files: vec!["src/lib.rs".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let changed = vec!["src/lib.rs".into()];
+        let result =
+            run_spec_compliance_check(&spec, &changed, std::path::Path::new("/nonexistent"));
+        assert!(result.passed);
+        assert_eq!(result.name, "spec_compliance");
+    }
+
+    #[test]
+    fn spec_compliance_check_warns_missing_file() {
+        let spec = crate::spec::Spec {
+            design: crate::spec::DesignSpec {
+                affected_files: vec!["src/lib.rs".into(), "src/missing.rs".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let changed = vec!["src/lib.rs".into()];
+        let result =
+            run_spec_compliance_check(&spec, &changed, std::path::Path::new("/nonexistent"));
+        // Warnings don't fail the check — only errors do
+        assert!(result.passed);
+        assert!(result.stdout.contains("src/missing.rs"));
+    }
+
+    #[test]
+    fn spec_compliance_check_fails_missing_proof() {
+        let spec = crate::spec::Spec {
+            proof_obligations: vec![crate::spec::ProofObligation {
+                property: "test".into(),
+                prover: "Z3".into(),
+                proof_file: Some("proofs/missing.z3".into()),
+            }],
+            ..Default::default()
+        };
+        let result =
+            run_spec_compliance_check(&spec, &[], std::path::Path::new("/nonexistent-repo-root"));
+        assert!(!result.passed);
+        assert!(result.stdout.contains("missing.z3"));
+    }
+
+    #[test]
+    fn spec_proof_checks_no_obligations() {
+        let spec = crate::spec::Spec::default();
+        let repo = RepoConfig {
+            name: RepoName::new("test"),
+            path: std::path::PathBuf::from("/tmp"),
+            build_cmd: "true".into(),
+            test_cmd: "true".into(),
+            fmt_cmd: "true".into(),
+            lint_cmd: "true".into(),
+            verify_cmd: None,
+            proofs_cmd: None,
+            claude_md: None,
+            safety_target: None,
+            ci: None,
+        };
+        let checks = run_spec_proof_checks(&spec, &repo).unwrap();
+        assert!(checks.is_empty());
     }
 
     #[test]

@@ -185,6 +185,110 @@ impl Spec {
     pub fn from_toml(content: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(content)?)
     }
+
+    /// Serialize the spec to TOML.
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Extract all requirement IDs from this spec.
+    pub fn requirement_ids(&self) -> Vec<String> {
+        self.requirements.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// Verify that the implementation matches the spec's expectations.
+    ///
+    /// Returns a list of compliance issues (empty = fully compliant).
+    /// Checks:
+    /// 1. `affected_files` — each listed file should appear in `actual_files_changed`
+    /// 2. `proof_obligations` — each proof_file should exist under `repo_root`
+    pub fn verify_implementation(
+        &self,
+        actual_files_changed: &[String],
+        repo_root: &std::path::Path,
+    ) -> Vec<SpecComplianceIssue> {
+        let mut issues = Vec::new();
+
+        // Check affected files: each spec-declared file should be in the changed set
+        for expected in &self.design.affected_files {
+            let found = actual_files_changed
+                .iter()
+                .any(|f| f.contains(expected) || expected.contains(f));
+            if !found {
+                issues.push(SpecComplianceIssue {
+                    category: ComplianceCategory::AffectedFile,
+                    message: format!(
+                        "spec declares affected file '{}' but it was not modified",
+                        expected
+                    ),
+                    severity: ComplianceSeverity::Warning,
+                });
+            }
+        }
+
+        // Check proof obligations: each proof_file should exist
+        for po in &self.proof_obligations {
+            if let Some(ref proof_file) = po.proof_file {
+                let path = repo_root.join(proof_file);
+                if !path.exists() {
+                    issues.push(SpecComplianceIssue {
+                        category: ComplianceCategory::ProofFile,
+                        message: format!(
+                            "proof obligation '{}' expects file '{}' but it does not exist",
+                            po.property, proof_file
+                        ),
+                        severity: ComplianceSeverity::Error,
+                    });
+                }
+            }
+        }
+
+        issues
+    }
+
+    /// Convert spec acceptance criteria to verification-tagged criteria.
+    ///
+    /// Uses the enrichment logic from the verification module to auto-tag
+    /// criteria that don't already have tags.
+    pub fn tagged_acceptance_criteria(&self) -> Vec<String> {
+        crate::verification::enrich_criteria(&self.acceptance_criteria)
+    }
+}
+
+/// Result of verifying an implementation against a spec.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecComplianceIssue {
+    pub category: ComplianceCategory,
+    pub message: String,
+    pub severity: ComplianceSeverity,
+}
+
+/// What aspect of spec compliance was checked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ComplianceCategory {
+    /// Expected file was not modified.
+    AffectedFile,
+    /// Required proof file is missing.
+    ProofFile,
+}
+
+/// How critical the compliance issue is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComplianceSeverity {
+    /// Non-blocking: may indicate spec was over-specified.
+    Warning,
+    /// Blocking: proof obligations must be met.
+    Error,
+}
+
+impl std::fmt::Display for SpecComplianceIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let level = match self.severity {
+            ComplianceSeverity::Warning => "WARN",
+            ComplianceSeverity::Error => "ERROR",
+        };
+        write!(f, "[{level}] {}", self.message)
+    }
 }
 
 #[cfg(test)]
@@ -254,5 +358,115 @@ mod tests {
     fn priority_display() {
         assert_eq!(format!("{}", Priority::P0), "P0");
         assert_eq!(format!("{}", Priority::P3), "P3");
+    }
+
+    #[test]
+    fn spec_toml_roundtrip() {
+        let spec = Spec {
+            title: "Test TOML roundtrip".into(),
+            context: "Testing serialization".into(),
+            requirements: vec![SpecRequirement {
+                id: "REQ-TEST-001".into(),
+                description: "Must roundtrip".into(),
+                rationale: "Testing".into(),
+                priority: Priority::P1,
+                safety_relevance: None,
+            }],
+            design: DesignSpec {
+                approach: "Direct serialization".into(),
+                affected_files: vec!["src/lib.rs".into()],
+                interfaces: Vec::new(),
+                constraints: Vec::new(),
+            },
+            acceptance_criteria: vec!["TOML roundtrip works (TEST)".into()],
+            proof_obligations: Vec::new(),
+            test_plan: Vec::new(),
+        };
+        let toml_str = spec.to_toml().unwrap();
+        let parsed = Spec::from_toml(&toml_str).unwrap();
+        assert_eq!(parsed.title, spec.title);
+        assert_eq!(parsed.requirements.len(), 1);
+        assert_eq!(parsed.requirements[0].id, "REQ-TEST-001");
+    }
+
+    #[test]
+    fn requirement_ids_extraction() {
+        let spec = Spec {
+            requirements: vec![
+                SpecRequirement {
+                    id: "REQ-001".into(),
+                    description: "First".into(),
+                    rationale: String::new(),
+                    priority: Priority::P1,
+                    safety_relevance: None,
+                },
+                SpecRequirement {
+                    id: "REQ-002".into(),
+                    description: "Second".into(),
+                    rationale: String::new(),
+                    priority: Priority::P2,
+                    safety_relevance: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(spec.requirement_ids(), vec!["REQ-001", "REQ-002"]);
+    }
+
+    #[test]
+    fn verify_implementation_affected_files() {
+        let spec = Spec {
+            design: DesignSpec {
+                affected_files: vec!["src/lib.rs".into(), "src/main.rs".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let changed = vec!["src/lib.rs".into()];
+        let issues = spec.verify_implementation(&changed, std::path::Path::new("/nonexistent"));
+        // src/main.rs was not changed → warning
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, ComplianceSeverity::Warning);
+        assert!(issues[0].message.contains("src/main.rs"));
+    }
+
+    #[test]
+    fn verify_implementation_proof_files() {
+        let tmp = std::env::temp_dir().join("thrum-spec-test");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let spec = Spec {
+            proof_obligations: vec![ProofObligation {
+                property: "test property".into(),
+                prover: "Z3".into(),
+                proof_file: Some("nonexistent_proof.z3".into()),
+            }],
+            ..Default::default()
+        };
+
+        let issues = spec.verify_implementation(&[], &tmp);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, ComplianceSeverity::Error);
+        assert!(issues[0].message.contains("nonexistent_proof.z3"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spec_tagged_acceptance_criteria() {
+        let spec = Spec {
+            acceptance_criteria: vec![
+                "Tests pass (TEST)".into(),
+                "Dashboard shows results".into(), // should get auto-tagged
+            ],
+            ..Default::default()
+        };
+        let tagged = spec.tagged_acceptance_criteria();
+        assert_eq!(tagged.len(), 2);
+        // First already has tag
+        assert!(tagged[0].contains("(TEST)"));
+        // Second should be enriched with a tag
+        assert!(tagged[1].contains('('));
     }
 }

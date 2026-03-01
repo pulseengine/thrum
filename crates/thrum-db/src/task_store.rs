@@ -469,4 +469,60 @@ mod tests {
         assert_eq!(claimed.title, "Failing");
         assert_eq!(claimed.status.label(), "claimed");
     }
+
+    /// Spec is stored in task metadata and survives roundtrip through DB.
+    #[test]
+    fn task_with_spec_roundtrip() {
+        use thrum_core::spec::{DesignSpec, Priority, ProofObligation, Spec, SpecRequirement};
+
+        let db = test_db();
+        let store = TaskStore::new(&db);
+
+        let spec = Spec {
+            title: "Add feature X".into(),
+            context: "Business requirement".into(),
+            requirements: vec![SpecRequirement {
+                id: "REQ-001".into(),
+                description: "Feature X must work".into(),
+                rationale: "Customer request".into(),
+                priority: Priority::P1,
+                safety_relevance: None,
+            }],
+            design: DesignSpec {
+                approach: "Modify module Y".into(),
+                affected_files: vec!["src/y.rs".into()],
+                interfaces: vec!["fn do_x() -> Result<()>".into()],
+                constraints: vec!["Must be backward compatible".into()],
+            },
+            acceptance_criteria: vec![
+                "Feature X works (TEST)".into(),
+                "Dashboard shows X (BROWSER)".into(),
+            ],
+            proof_obligations: vec![ProofObligation {
+                property: "X is safe".into(),
+                prover: "Z3".into(),
+                proof_file: Some("proofs/x.z3".into()),
+            }],
+            test_plan: vec!["Manual edge case testing".into()],
+        };
+
+        let mut task = Task::new(RepoName::new("loom"), "Add X".into(), "desc".into());
+        task.spec = Some(spec);
+        task.requirement_id = Some("REQ-001".into());
+
+        let inserted = store.insert(task).unwrap();
+        let fetched = store.get(&inserted.id).unwrap().unwrap();
+
+        // Spec survived the roundtrip
+        assert!(fetched.spec.is_some());
+        let fetched_spec = fetched.spec.unwrap();
+        assert_eq!(fetched_spec.title, "Add feature X");
+        assert_eq!(fetched_spec.requirements.len(), 1);
+        assert_eq!(fetched_spec.requirements[0].id, "REQ-001");
+        assert_eq!(fetched_spec.design.affected_files, vec!["src/y.rs"]);
+        assert_eq!(fetched_spec.proof_obligations.len(), 1);
+        assert_eq!(fetched_spec.proof_obligations[0].prover, "Z3");
+        assert_eq!(fetched_spec.acceptance_criteria.len(), 2);
+        assert_eq!(fetched.requirement_id, Some("REQ-001".into()));
+    }
 }

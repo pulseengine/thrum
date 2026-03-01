@@ -121,6 +121,10 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/tasks/{id}/diff", get(get_task_diff))
         .route("/api/v1/tasks/{id}/approve", post(approve_task))
         .route("/api/v1/tasks/{id}/reject", post(reject_task))
+        .route(
+            "/api/v1/tasks/{id}/spec",
+            get(get_task_spec).post(set_task_spec),
+        )
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/records", get(list_trace_records))
         .route("/api/v1/traces/matrix", get(trace_matrix))
@@ -442,6 +446,53 @@ async fn reject_task(
     task.status = TaskStatus::Rejected {
         feedback: req.feedback,
     };
+    task.updated_at = Utc::now();
+    store.update(&task)?;
+
+    Ok(Json(TaskResponse::from(task)))
+}
+
+// ─── Spec ────────────────────────────────────────────────────────────────
+
+/// GET /api/v1/tasks/{id}/spec — view a task's structured spec
+async fn get_task_spec(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Option<thrum_core::spec::Spec>>, AppError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let task = store
+        .get(&TaskId(id))?
+        .ok_or_else(|| AppError::internal(format!("task {id} not found")))?;
+    Ok(Json(task.spec))
+}
+
+#[derive(Deserialize)]
+struct SetSpecRequest {
+    spec: thrum_core::spec::Spec,
+}
+
+/// POST /api/v1/tasks/{id}/spec — set a task's structured spec
+async fn set_task_spec(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<SetSpecRequest>,
+) -> Result<Json<TaskResponse>, AppError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let mut task = store
+        .get(&TaskId(id))?
+        .ok_or_else(|| AppError::internal(format!("task {id} not found")))?;
+
+    task.acceptance_criteria = req.spec.tagged_acceptance_criteria();
+    let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
+    task.tagged_criteria = audit.tagged_criteria;
+
+    if task.requirement_id.is_none() {
+        task.requirement_id = req.spec.requirements.first().map(|r| r.id.clone());
+    }
+
+    task.spec = Some(req.spec);
     task.updated_at = Utc::now();
     store.update(&task)?;
 

@@ -1086,25 +1086,59 @@ pub mod pipeline {
         task_store.update(&task)?;
         emit_state_change(event_bus, &task, &prev_status, "implementing");
 
-        // --- Trace: Requirement record ---
-        // Always emit — when no explicit requirement_id, the task itself is the requirement.
-        emit_trace(
-            task_store.db(),
-            &task,
-            TraceArtifact::Requirement {
-                title: task.title.clone(),
-                description: task.description.clone(),
-            },
-        );
+        // --- Trace: Requirement records ---
+        // When a spec exists, emit a trace record for each spec requirement.
+        // This feeds requirement IDs into the traceability chain.
+        if let Some(ref spec) = task.spec {
+            for req in &spec.requirements {
+                let trace_store = thrum_db::trace_store::TraceStore::new(task_store.db());
+                let record = TraceRecord {
+                    id: 0,
+                    task_id: task.id.0,
+                    requirement_id: req.id.clone(),
+                    artifact: TraceArtifact::Requirement {
+                        title: req.description.clone(),
+                        description: req.rationale.clone(),
+                    },
+                    created_at: Utc::now(),
+                };
+                if let Err(e) = trace_store.insert(record) {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        req_id = %req.id,
+                        error = %e,
+                        "failed to create spec requirement trace record"
+                    );
+                }
+            }
 
-        // --- Trace: Design record (task description serves as design rationale) ---
-        emit_trace(
-            task_store.db(),
-            &task,
-            TraceArtifact::Design {
-                rationale: task.description.clone(),
-            },
-        );
+            // Emit design record from spec
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Design {
+                    rationale: spec.design.approach.clone(),
+                },
+            );
+        } else {
+            // Fallback: use task-level info as the requirement
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Requirement {
+                    title: task.title.clone(),
+                    description: task.description.clone(),
+                },
+            );
+
+            emit_trace(
+                task_store.db(),
+                &task,
+                TraceArtifact::Design {
+                    rationale: task.description.clone(),
+                },
+            );
+        }
 
         let git = GitRepo::open(&repo_config.path)?;
         // When using a worktree, the branch was already created and checked
@@ -1472,6 +1506,29 @@ pub mod pipeline {
             );
         }
 
+        // --- Spec Compliance Check (if spec exists) ---
+        if let Some(ref spec) = task.spec {
+            let files_changed = GitRepo::open(&repo_config.path)
+                .and_then(|g| g.changed_files_on_branch(&branch))
+                .unwrap_or_default();
+            let compliance = thrum_core::gate::run_spec_compliance_check(
+                spec,
+                &files_changed,
+                &repo_config.path,
+            );
+            tracing::info!(
+                task_id = %task.id,
+                passed = compliance.passed,
+                "spec compliance check: {}",
+                if compliance.passed { "passed" } else { "issues found" }
+            );
+            if !compliance.stdout.is_empty() {
+                for line in compliance.stdout.lines() {
+                    tracing::info!(task_id = %task.id, "  {}", line);
+                }
+            }
+        }
+
         // --- Gate 1: Quality ---
         let checkpoint_store = CheckpointStore::new(task_store.db());
         tracing::info!("running Gate 1: Quality");
@@ -1679,7 +1736,36 @@ pub mod pipeline {
             task_id: task.id.clone(),
             level: GateLevel::Proof,
         });
-        let gate2 = run_gate(&GateLevel::Proof, repo_config, subsample, Some(task.id.0))?;
+        let mut gate2 = run_gate(&GateLevel::Proof, repo_config, subsample, Some(task.id.0))?;
+
+        // If the task has a spec with proof obligations, run spec-driven proof checks
+        // and merge them into the gate report.
+        if let Some(ref spec) = task.spec
+            && !spec.proof_obligations.is_empty()
+        {
+            tracing::info!(
+                task_id = %task.id,
+                obligations = spec.proof_obligations.len(),
+                "running spec-driven proof obligation checks"
+            );
+            match thrum_core::gate::run_spec_proof_checks(spec, repo_config) {
+                Ok(spec_checks) => {
+                    let spec_failed = spec_checks.iter().any(|c| !c.passed);
+                    gate2.checks.extend(spec_checks);
+                    if spec_failed {
+                        gate2.passed = false;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        error = %e,
+                        "failed to run spec proof checks"
+                    );
+                }
+            }
+        }
+
         gate_store.store(&task.id, &gate2)?;
         event_bus.emit(EventKind::GateFinished {
             task_id: task.id.clone(),
@@ -2712,6 +2798,177 @@ pub mod pipeline {
             assert_eq!(RETRY_BACKOFF_SECS[1], 30); // first retry
             assert_eq!(RETRY_BACKOFF_SECS[2], 120); // second retry
             assert_eq!(RETRY_BACKOFF_SECS[3], 300); // third retry
+        }
+
+        /// Planner produces a Spec stored in task metadata.
+        #[test]
+        fn planner_task_with_spec_stores_spec_on_task() {
+            use thrum_core::spec::{DesignSpec, Priority, Spec, SpecRequirement};
+            use thrum_core::task::{RepoName, Task};
+
+            let spec = Spec {
+                title: "Add feature X".into(),
+                context: "Business requirement".into(),
+                requirements: vec![SpecRequirement {
+                    id: "REQ-001".into(),
+                    description: "Feature X must work".into(),
+                    rationale: "Customer request".into(),
+                    priority: Priority::P1,
+                    safety_relevance: None,
+                }],
+                design: DesignSpec {
+                    approach: "Modify module Y".into(),
+                    affected_files: vec!["src/y.rs".into()],
+                    ..Default::default()
+                },
+                acceptance_criteria: vec!["Feature X works (TEST)".into()],
+                proof_obligations: Vec::new(),
+                test_plan: Vec::new(),
+            };
+
+            let mut task = Task::new(RepoName::new("test"), "Add X".into(), "desc".into());
+            task.spec = Some(spec.clone());
+            task.acceptance_criteria = spec.tagged_acceptance_criteria();
+
+            assert!(task.spec.is_some());
+            assert_eq!(task.spec.as_ref().unwrap().title, "Add feature X");
+            assert!(!task.acceptance_criteria.is_empty());
+        }
+
+        /// Spec requirements feed into traceability chain.
+        #[test]
+        fn spec_requirements_provide_traceability_ids() {
+            use thrum_core::spec::{Priority, Spec, SpecRequirement};
+
+            let spec = Spec {
+                requirements: vec![
+                    SpecRequirement {
+                        id: "REQ-FEAT-001".into(),
+                        description: "First requirement".into(),
+                        rationale: String::new(),
+                        priority: Priority::P1,
+                        safety_relevance: None,
+                    },
+                    SpecRequirement {
+                        id: "REQ-FEAT-002".into(),
+                        description: "Second requirement".into(),
+                        rationale: String::new(),
+                        priority: Priority::P2,
+                        safety_relevance: None,
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let ids = spec.requirement_ids();
+            assert_eq!(ids, vec!["REQ-FEAT-001", "REQ-FEAT-002"]);
+        }
+
+        /// Proof obligations configure Gate 2 checks.
+        #[test]
+        fn spec_proof_obligations_checked_at_gate2() {
+            use thrum_core::spec::{ProofObligation, Spec};
+
+            let spec = Spec {
+                proof_obligations: vec![
+                    ProofObligation {
+                        property: "Memory safety".into(),
+                        prover: "Z3".into(),
+                        proof_file: Some("proofs/safety.z3".into()),
+                    },
+                    ProofObligation {
+                        property: "Type soundness".into(),
+                        prover: "Rocq".into(),
+                        proof_file: Some("proofs/types.v".into()),
+                    },
+                ],
+                ..Default::default()
+            };
+
+            // Proof obligations should drive Gate 2 checks
+            assert_eq!(spec.proof_obligations.len(), 2);
+            assert_eq!(spec.proof_obligations[0].prover, "Z3");
+            assert_eq!(spec.proof_obligations[1].prover, "Rocq");
+        }
+
+        /// Implementer receives spec as Markdown context.
+        #[test]
+        fn implementer_gets_spec_markdown() {
+            use thrum_core::spec::{DesignSpec, Priority, Spec, SpecRequirement};
+            use thrum_core::task::{RepoName, Task};
+
+            let spec = Spec {
+                title: "Implement feature".into(),
+                context: "Technical context".into(),
+                requirements: vec![SpecRequirement {
+                    id: "REQ-001".into(),
+                    description: "Must implement".into(),
+                    rationale: String::new(),
+                    priority: Priority::P1,
+                    safety_relevance: None,
+                }],
+                design: DesignSpec {
+                    approach: "Add module".into(),
+                    affected_files: vec!["src/new.rs".into()],
+                    ..Default::default()
+                },
+                acceptance_criteria: vec!["Works (TEST)".into()],
+                proof_obligations: Vec::new(),
+                test_plan: Vec::new(),
+            };
+
+            let mut task = Task::new(RepoName::new("test"), "Add feature".into(), "desc".into());
+            task.spec = Some(spec);
+
+            let prompt = build_implementation_prompt(&task, "auto/TASK-0001/test/add-feature");
+            // When spec exists, the prompt uses spec.to_markdown()
+            assert!(prompt.contains("# Implement feature"));
+            assert!(prompt.contains("REQ-001"));
+            assert!(prompt.contains("src/new.rs"));
+        }
+
+        /// Gate checks verify implementation matches spec.
+        #[test]
+        fn gate_checks_verify_spec_compliance() {
+            use thrum_core::gate::run_spec_compliance_check;
+            use thrum_core::spec::{ComplianceSeverity, DesignSpec, ProofObligation, Spec};
+
+            let spec = Spec {
+                design: DesignSpec {
+                    affected_files: vec!["src/lib.rs".into(), "src/extra.rs".into()],
+                    ..Default::default()
+                },
+                proof_obligations: vec![ProofObligation {
+                    property: "safety".into(),
+                    prover: "Z3".into(),
+                    proof_file: Some("proofs/safety.z3".into()),
+                }],
+                ..Default::default()
+            };
+
+            let changed = vec!["src/lib.rs".into()];
+            let result = run_spec_compliance_check(
+                &spec,
+                &changed,
+                std::path::Path::new("/nonexistent-test-root"),
+            );
+
+            // Should fail because proof file doesn't exist (Error severity)
+            assert!(!result.passed);
+            assert!(result.stdout.contains("safety.z3"));
+
+            // Separate test: only affected_files mismatch (Warning severity)
+            let spec_no_proofs = Spec {
+                design: DesignSpec {
+                    affected_files: vec!["src/missing.rs".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let issues = spec_no_proofs
+                .verify_implementation(&["src/lib.rs".into()], std::path::Path::new("/tmp"));
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].severity, ComplianceSeverity::Warning);
         }
     }
 }

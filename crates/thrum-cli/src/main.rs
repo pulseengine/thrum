@@ -342,6 +342,19 @@ enum TaskAction {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// View or set a task's structured specification (SDD).
+    ///
+    /// Without --set, prints the current spec as Markdown (or TOML with --toml).
+    /// With --set, loads a TOML spec file and stores it on the task.
+    Spec {
+        id: i64,
+        /// Path to a TOML spec file to set on the task.
+        #[arg(long)]
+        set: Option<PathBuf>,
+        /// Output as TOML instead of Markdown.
+        #[arg(long)]
+        toml: bool,
+    },
 }
 
 #[tokio::main]
@@ -1354,9 +1367,21 @@ async fn invoke_planner(
         }
         let mut task = Task::new(repo_name, pt.title, pt.description);
         task.requirement_id = pt.requirement_id;
-        // Enrich criteria with verification tags if not already tagged
-        task.acceptance_criteria =
-            thrum_core::verification::enrich_criteria(&pt.acceptance_criteria);
+
+        // If the planner produced a structured spec, store it and use its criteria
+        if let Some(spec) = pt.spec {
+            task.acceptance_criteria = spec.tagged_acceptance_criteria();
+            // If no explicit requirement_id, use the first spec requirement
+            if task.requirement_id.is_none() {
+                task.requirement_id = spec.requirements.first().map(|r| r.id.clone());
+            }
+            task.spec = Some(spec);
+        } else {
+            // Enrich criteria with verification tags if not already tagged
+            task.acceptance_criteria =
+                thrum_core::verification::enrich_criteria(&pt.acceptance_criteria);
+        }
+
         // Pre-parse tagged criteria for storage
         let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
         task.tagged_criteria = audit.tagged_criteria;
@@ -1377,6 +1402,9 @@ struct PlannerTask {
     acceptance_criteria: Vec<String>,
     #[serde(default)]
     requirement_id: Option<String>,
+    /// Structured spec produced by planner agent (optional).
+    #[serde(default)]
+    spec: Option<Spec>,
 }
 
 // ─── Release Pipeline ───────────────────────────────────────────────────
@@ -1801,6 +1829,58 @@ fn cmd_task(db: &redb::Database, action: TaskAction, trace_dir: &Path) -> Result
                 }
                 None => {
                     println!("No stored session for TASK-{id:04}");
+                }
+            }
+        }
+
+        TaskAction::Spec { id, set, toml } => {
+            let task_id = TaskId(id);
+
+            if let Some(spec_path) = set {
+                // Set mode: load spec from TOML and store on task
+                let mut task = store
+                    .get(&task_id)?
+                    .context(format!("task {id} not found"))?;
+
+                let content = std::fs::read_to_string(&spec_path)
+                    .context(format!("failed to read spec: {}", spec_path.display()))?;
+                let parsed_spec = Spec::from_toml(&content)?;
+
+                // Update acceptance criteria from spec
+                task.acceptance_criteria = parsed_spec.tagged_acceptance_criteria();
+                let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
+                task.tagged_criteria = audit.tagged_criteria;
+
+                // Use first spec requirement as requirement_id if not already set
+                if task.requirement_id.is_none() {
+                    task.requirement_id = parsed_spec.requirements.first().map(|r| r.id.clone());
+                }
+
+                task.spec = Some(parsed_spec);
+                task.updated_at = Utc::now();
+                store.update(&task)?;
+                println!("Spec set for TASK-{id:04}: {}", task.title);
+            } else {
+                // View mode: print spec
+                let task = store
+                    .get(&task_id)?
+                    .context(format!("task {id} not found"))?;
+
+                match &task.spec {
+                    Some(spec) => {
+                        if toml {
+                            match spec.to_toml() {
+                                Ok(toml_str) => println!("{toml_str}"),
+                                Err(e) => anyhow::bail!("failed to serialize spec: {e}"),
+                            }
+                        } else {
+                            println!("{}", spec.to_markdown());
+                        }
+                    }
+                    None => {
+                        println!("TASK-{id:04} has no structured spec.");
+                        println!("\nUse `thrum task spec {id} --set <spec.toml>` to attach one.");
+                    }
                 }
             }
         }
