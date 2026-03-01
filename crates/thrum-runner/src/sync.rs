@@ -20,6 +20,20 @@ use thrum_db::task_store::TaskStore;
 
 use crate::event_bus::EventBus;
 
+/// Create a git Command with cleaned environment.
+///
+/// Removes GIT_DIR, GIT_INDEX_FILE, and GIT_WORK_TREE so that the
+/// command operates on the repo at `current_dir` rather than whatever
+/// git context the parent process may be running in (e.g. pre-commit hooks).
+fn git_command(repo_path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE");
+    cmd
+}
+
 /// Tracks accumulated merges for batched sync strategy.
 #[derive(Debug)]
 pub struct SyncState {
@@ -84,17 +98,15 @@ impl SyncState {
 
 /// Fetch the latest remote main branch.
 pub fn fetch_remote_main(repo_path: &Path) -> Result<()> {
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["fetch", "origin", "main"])
-        .current_dir(repo_path)
         .output()
         .context("failed to execute git fetch")?;
 
     if !output.status.success() {
         // Try master if main fails
-        let output2 = Command::new("git")
+        let output2 = git_command(repo_path)
             .args(["fetch", "origin", "master"])
-            .current_dir(repo_path)
             .output()
             .context("failed to execute git fetch for master")?;
 
@@ -109,18 +121,16 @@ pub fn fetch_remote_main(repo_path: &Path) -> Result<()> {
 
 /// Detect the default branch name (main or master).
 fn detect_default_branch(repo_path: &Path) -> Result<String> {
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["rev-parse", "--verify", "refs/heads/main"])
-        .current_dir(repo_path)
         .output()?;
 
     if output.status.success() {
         return Ok("main".into());
     }
 
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["rev-parse", "--verify", "refs/heads/master"])
-        .current_dir(repo_path)
         .output()?;
 
     if output.status.success() {
@@ -133,9 +143,8 @@ fn detect_default_branch(repo_path: &Path) -> Result<String> {
 /// Get the current local SHA for main.
 pub fn local_main_sha(repo_path: &Path) -> Result<String> {
     let branch = detect_default_branch(repo_path)?;
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["rev-parse", &format!("refs/heads/{branch}")])
-        .current_dir(repo_path)
         .output()
         .context("failed to get local main SHA")?;
 
@@ -156,14 +165,13 @@ pub fn fast_forward_main(repo_path: &Path, remote_sha: &str) -> Result<bool> {
     }
 
     // Try fast-forward via update-ref
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args([
             "update-ref",
             &format!("refs/heads/{branch}"),
             remote_sha,
             &local_sha,
         ])
-        .current_dir(repo_path)
         .output()
         .context("failed to update-ref for fast-forward")?;
 
@@ -172,18 +180,14 @@ pub fn fast_forward_main(repo_path: &Path, remote_sha: &str) -> Result<bool> {
     }
 
     // If update-ref fails, try a merge-based approach
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["rebase", &format!("origin/{branch}"), &branch])
-        .current_dir(repo_path)
         .output()
         .context("failed to rebase local main onto remote")?;
 
     if !output.status.success() {
         // Abort the rebase
-        let _ = Command::new("git")
-            .args(["rebase", "--abort"])
-            .current_dir(repo_path)
-            .output();
+        let _ = git_command(repo_path).args(["rebase", "--abort"]).output();
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("failed to fast-forward local main: {stderr}");
@@ -213,17 +217,15 @@ pub fn rebase_branch(
         }
     };
 
-    let output = Command::new("git")
+    let output = git_command(repo_path)
         .args(["rebase", &default_branch, branch])
-        .current_dir(repo_path)
         .output();
 
     match output {
         Ok(out) if out.status.success() => {
             // Get the new HEAD SHA for this branch
-            let sha_output = Command::new("git")
+            let sha_output = git_command(repo_path)
                 .args(["rev-parse", &format!("refs/heads/{branch}")])
-                .current_dir(repo_path)
                 .output();
 
             let new_sha = sha_output
@@ -247,10 +249,7 @@ pub fn rebase_branch(
             let had_conflicts = stderr.contains("CONFLICT") || stderr.contains("conflict");
 
             // Abort the rebase
-            let _ = Command::new("git")
-                .args(["rebase", "--abort"])
-                .current_dir(repo_path)
-                .output();
+            let _ = git_command(repo_path).args(["rebase", "--abort"]).output();
 
             BranchRebaseResult {
                 branch: branch.into(),
@@ -326,9 +325,8 @@ pub fn execute_sync(
 
     // Step 2: Get remote SHA
     let branch = detect_default_branch(repo_path)?;
-    let remote_sha_output = Command::new("git")
+    let remote_sha_output = git_command(repo_path)
         .args(["rev-parse", &format!("origin/{branch}")])
-        .current_dir(repo_path)
         .output()
         .context("failed to get remote SHA")?;
 
@@ -450,9 +448,8 @@ pub fn update_worktree_bases(
 
         let wt_path = entry.path();
         // Update the worktree's view of main
-        let _ = Command::new("git")
+        let _ = git_command(&wt_path)
             .args(["update-ref", &format!("refs/heads/{branch}"), &new_sha])
-            .current_dir(&wt_path)
             .output();
     }
 

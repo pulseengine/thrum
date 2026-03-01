@@ -154,6 +154,11 @@ enum Commands {
     },
     /// Live TUI dashboard showing agent activity.
     Watch,
+    /// Inspect and manage harness improvement loop.
+    Harness {
+        #[command(subcommand)]
+        action: HarnessAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +233,53 @@ enum MemoryAction {
 }
 
 #[derive(Subcommand)]
+enum HarnessAction {
+    /// List harness gaps (unresolved by default).
+    Gaps {
+        /// Show all gaps including resolved ones.
+        #[arg(long)]
+        all: bool,
+        /// Filter by repo.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Show harness effectiveness metrics.
+    Metrics,
+    /// Show a specific harness gap by ID.
+    Show { id: String },
+    /// Record a harness gap manually.
+    AddGap {
+        /// Description of what's missing.
+        #[arg(long)]
+        description: String,
+        /// Suggested check to add.
+        #[arg(long)]
+        check: String,
+        /// Repo this applies to (optional).
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Resolve a harness gap (mark as fixed).
+    Resolve { id: String },
+    /// Create a task to fix a harness gap.
+    CreateTask {
+        /// Harness gap ID.
+        id: String,
+        /// Repo to create the task in.
+        #[arg(long)]
+        repo: String,
+    },
+    /// Run harness self-test (verify gates catch known-bad mutations).
+    SelfTest {
+        /// Repo to test against.
+        #[arg(long)]
+        repo: String,
+    },
+    /// Show the latest self-test results.
+    SelfTestResults,
+}
+
+#[derive(Subcommand)]
 enum TaskAction {
     /// Add a new task to the queue.
     Add {
@@ -253,10 +305,16 @@ enum TaskAction {
     /// Approve a task awaiting checkpoint review.
     Approve { id: i64 },
     /// Reject a task with feedback.
+    ///
+    /// Use --gap-check to describe what check would have caught the issue.
+    /// This records a harness gap for systematic improvement.
     Reject {
         id: i64,
         #[arg(long)]
         feedback: String,
+        /// What check would have caught this? Records a harness gap.
+        #[arg(long)]
+        gap_check: Option<String>,
     },
     /// Show detailed info about a task.
     Show { id: i64 },
@@ -377,6 +435,10 @@ async fn main() -> Result<()> {
                 Some(cli.config.clone()),
             )?);
             thrum_api::serve(state, &bind).await
+        }
+        Commands::Harness { action } => {
+            let db = open_db()?;
+            cmd_harness(&db, action)
         }
         Commands::Changelog => {
             cmd_changelog();
@@ -1635,12 +1697,42 @@ fn cmd_task(db: &redb::Database, action: TaskAction, trace_dir: &Path) -> Result
             store.update(&task)?;
             println!("Approved {}: {}", task.id, task.title);
         }
-        TaskAction::Reject { id, feedback } => {
+        TaskAction::Reject {
+            id,
+            feedback,
+            gap_check,
+        } => {
             let mut task = store
                 .get(&TaskId(id))?
                 .context(format!("task {id} not found"))?;
 
-            task.status = TaskStatus::Rejected { feedback };
+            // Record harness gap if the user specified what check would have caught this
+            if let Some(ref check) = gap_check {
+                use thrum_core::harness::HarnessGap;
+                use thrum_db::harness_store::HarnessStore;
+
+                let harness_store = HarnessStore::new(db);
+                let gap = HarnessGap::from_rejection(
+                    task.id.clone(),
+                    Some(task.repo.clone()),
+                    feedback.clone(),
+                    check.clone(),
+                );
+                harness_store.store_gap(&gap)?;
+                println!(
+                    "Recorded harness gap: {} (suggested check: {})",
+                    gap.id, check
+                );
+            } else {
+                println!("Tip: Use --gap-check to record what check would have caught this issue.");
+                println!(
+                    "  Example: thrum task reject {id} --feedback '...' --gap-check 'Add property test for X'"
+                );
+            }
+
+            task.status = TaskStatus::Rejected {
+                feedback: feedback.clone(),
+            };
             task.updated_at = Utc::now();
             store.update(&task)?;
             println!("Rejected {}: {}", task.id, task.title);
@@ -1910,6 +2002,255 @@ fn cmd_memory(db: &redb::Database, action: MemoryAction) -> Result<()> {
                     println!("Cleared {count} memory entries");
                 }
                 write_txn.commit()?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_harness(db: &redb::Database, action: HarnessAction) -> Result<()> {
+    use thrum_core::harness::{self, HarnessGap, HarnessMetrics, SelfTestSummary};
+    use thrum_db::harness_store::HarnessStore;
+
+    let store = HarnessStore::new(db);
+
+    match action {
+        HarnessAction::Gaps { all, repo } => {
+            let repo_filter = repo.map(RepoName::new);
+            let gaps = if all {
+                store.list_gaps(repo_filter.as_ref())?
+            } else {
+                store.list_unresolved_gaps(repo_filter.as_ref())?
+            };
+
+            if gaps.is_empty() {
+                println!("No harness gaps found.");
+            } else {
+                println!("=== Harness Gaps ===\n");
+                println!(
+                    "{:<30} {:<10} {:<10} {:<8} DESCRIPTION",
+                    "ID", "REPO", "RESOLVED", "TASK"
+                );
+                println!("{}", "-".repeat(90));
+                for gap in &gaps {
+                    let repo_str = gap
+                        .repo
+                        .as_ref()
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "all".into());
+                    let resolved_str = if gap.resolved { "yes" } else { "no" };
+                    let task_str = gap
+                        .task_created
+                        .as_ref()
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into());
+                    let desc: String = gap.description.chars().take(40).collect();
+                    println!(
+                        "{:<30} {:<10} {:<10} {:<8} {}",
+                        gap.id, repo_str, resolved_str, task_str, desc,
+                    );
+                }
+                println!("\n({} gaps)", gaps.len());
+            }
+        }
+
+        HarnessAction::Metrics => {
+            let task_store = TaskStore::new(db);
+            let gate_store = GateStore::new(db);
+            let tasks = task_store.list(None, None)?;
+
+            // Collect gate reports for all tasks
+            let mut gate_reports = Vec::new();
+            let mut rejected_ids = Vec::new();
+            let mut merged_ids = Vec::new();
+
+            for task in &tasks {
+                let reports = gate_store.get_all_for_task(&task.id)?;
+                for report in reports {
+                    gate_reports.push((task.id.clone(), report));
+                }
+                match &task.status {
+                    TaskStatus::Rejected { .. } => rejected_ids.push(task.id.clone()),
+                    TaskStatus::Merged { .. } => merged_ids.push(task.id.clone()),
+                    _ => {}
+                }
+            }
+
+            let gaps = store.list_gaps(None)?;
+            let metrics = HarnessMetrics::compute(&gate_reports, &rejected_ids, &merged_ids, &gaps);
+
+            println!("=== Harness Effectiveness Metrics ===\n");
+
+            if metrics.checks.is_empty() {
+                println!("No gate check data available yet.");
+            } else {
+                println!(
+                    "{:<20} {:<8} {:<6} {:<6} {:<6} {:<6} {:<10} {:<10}",
+                    "CHECK", "RUNS", "TP", "FP", "FN", "TN", "DETECT%", "PRECIS%"
+                );
+                println!("{}", "-".repeat(80));
+                for c in &metrics.checks {
+                    println!(
+                        "{:<20} {:<8} {:<6} {:<6} {:<6} {:<6} {:<10.1} {:<10.1}",
+                        c.check_name,
+                        c.total_runs,
+                        c.true_positives,
+                        c.false_positives,
+                        c.false_negatives,
+                        c.true_negatives,
+                        c.detection_rate() * 100.0,
+                        c.precision() * 100.0,
+                    );
+                }
+
+                if let Some(best) = metrics.best_detection_check() {
+                    println!(
+                        "\nBest detection rate: {} ({:.1}%)",
+                        best.check_name,
+                        best.detection_rate() * 100.0
+                    );
+                }
+            }
+
+            println!("\nHarness gaps:");
+            println!("  Total:    {}", metrics.total_gaps);
+            println!("  Resolved: {}", metrics.resolved_gaps);
+            println!("  Tasks:    {}", metrics.tasks_created);
+
+            // Show latest self-test results if available
+            if let Some(latest) = store.latest_self_test()? {
+                println!("\nLatest self-test:");
+                println!("  Mutations tested: {}", latest.total);
+                println!("  Caught: {}", latest.caught_count);
+                println!("  Missed: {}", latest.missed_count);
+                println!("  Score: {:.1}%", latest.mutation_score * 100.0);
+            }
+        }
+
+        HarnessAction::Show { id } => match store.get_gap(&id)? {
+            Some(gap) => {
+                println!("{}", serde_json::to_string_pretty(&gap)?);
+            }
+            None => {
+                println!("Harness gap not found: {id}");
+            }
+        },
+
+        HarnessAction::AddGap {
+            description,
+            check,
+            repo,
+        } => {
+            let gap = HarnessGap {
+                id: format!("gap-manual-{}", Utc::now().timestamp_millis() % 100_000),
+                repo: repo.map(RepoName::new),
+                description: description.clone(),
+                suggested_check: check.clone(),
+                source: thrum_core::harness::GapSource::Manual {
+                    reporter: "cli".into(),
+                },
+                task_created: None,
+                resolved: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            store.store_gap(&gap)?;
+            println!("Created harness gap: {}", gap.id);
+            println!("  Description: {description}");
+            println!("  Suggested check: {check}");
+        }
+
+        HarnessAction::Resolve { id } => match store.get_gap(&id)? {
+            Some(mut gap) => {
+                gap.mark_resolved();
+                store.store_gap(&gap)?;
+                println!("Resolved harness gap: {id}");
+            }
+            None => {
+                anyhow::bail!("harness gap not found: {id}");
+            }
+        },
+
+        HarnessAction::CreateTask { id, repo } => {
+            let gap = store
+                .get_gap(&id)?
+                .context(format!("harness gap not found: {id}"))?;
+
+            let task_store = TaskStore::new(db);
+            let repo_name = RepoName::new(&repo);
+            let task = harness::create_harness_improvement_task(&gap, repo_name);
+            let task = task_store.insert(task)?;
+            println!("Created task {}: {}", task.id, task.title);
+
+            // Update gap with task reference
+            let mut gap = gap;
+            gap.set_task_created(task.id.clone());
+            store.store_gap(&gap)?;
+            println!("Updated gap {} with task reference", gap.id);
+        }
+
+        HarnessAction::SelfTest { repo } => {
+            println!("=== Harness Self-Test ===\n");
+            println!("Repo: {repo}");
+            println!("Generating standard mutations...\n");
+
+            let mutations = harness::standard_rust_mutations();
+            println!("Standard mutations ({}):", mutations.len());
+            for m in &mutations {
+                println!(
+                    "  - {} (expected: {} / {})",
+                    m.description, m.expected_gate, m.expected_check
+                );
+            }
+
+            println!("\nNote: Full self-test execution requires running gate checks");
+            println!("against mutated code. Use `thrum run` with self-test mode");
+            println!("or run mutations manually and record results.\n");
+
+            // Store a placeholder summary showing the available mutations
+            let summary = SelfTestSummary::from_results(vec![]);
+            let key = store.store_self_test(&summary)?;
+            println!("Stored self-test plan: {key}");
+            println!(
+                "Mutation score: {:.1}% (no mutations tested yet)",
+                summary.mutation_score * 100.0
+            );
+        }
+
+        HarnessAction::SelfTestResults => {
+            if let Some(latest) = store.latest_self_test()? {
+                println!("=== Latest Self-Test Results ===\n");
+                println!("Tested: {}", latest.tested_at);
+                println!("Total mutations: {}", latest.total);
+                println!("Caught: {}", latest.caught_count);
+                println!("Missed: {}", latest.missed_count);
+                println!("Mutation score: {:.1}%\n", latest.mutation_score * 100.0);
+
+                if !latest.results.is_empty() {
+                    println!("{:<40} {:<10} {:<20}", "MUTATION", "STATUS", "CAUGHT BY");
+                    println!("{}", "-".repeat(70));
+                    for r in &latest.results {
+                        let status = if r.caught { "CAUGHT" } else { "MISSED" };
+                        let caught_by = r.caught_by.as_deref().unwrap_or("-");
+                        println!(
+                            "{:<40} {:<10} {:<20}",
+                            r.mutation.description, status, caught_by
+                        );
+                    }
+                }
+
+                let missed = latest.missed_mutations();
+                if !missed.is_empty() {
+                    println!("\nMissed mutations (harness gaps):");
+                    for m in &missed {
+                        println!("  - {}", m.mutation.description);
+                    }
+                }
+            } else {
+                println!(
+                    "No self-test results found. Run `thrum harness self-test --repo <repo>` first."
+                );
             }
         }
     }

@@ -8,6 +8,7 @@ pub mod convergence;
 pub mod coordination;
 pub mod event;
 pub mod gate;
+pub mod harness;
 pub mod memory;
 pub mod repo;
 pub mod role;
