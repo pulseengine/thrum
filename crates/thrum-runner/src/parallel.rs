@@ -1427,17 +1427,17 @@ pub mod pipeline {
             emit_state_change(event_bus, &task, "implementing", "gate1_failed");
             let report = thrum_core::task::GateReport {
                 level: thrum_core::task::GateLevel::Quality,
-                checks: vec![thrum_core::task::CheckResult {
-                    name: "implementation_produced_changes".into(),
-                    passed: false,
-                    stdout: String::new(),
-                    stderr: format!(
+                checks: vec![thrum_core::task::CheckResult::simple(
+                    "implementation_produced_changes",
+                    false,
+                    "",
+                    format!(
                         "Agent returned without making any changes (exit code: {:?}). \
                          This usually means the API rate limit was hit or the agent errored.",
                         result.exit_code,
                     ),
-                    exit_code: result.exit_code.unwrap_or(-1),
-                }],
+                    result.exit_code.unwrap_or(-1),
+                )],
                 passed: false,
                 duration_secs: 0.0,
             };
@@ -1895,13 +1895,13 @@ pub mod pipeline {
             tracing::info!("no integration steps configured, Gate 3 passes vacuously");
             thrum_core::task::GateReport {
                 level: GateLevel::Integration,
-                checks: vec![thrum_core::task::CheckResult {
-                    name: "no_integration_steps".into(),
-                    passed: true,
-                    stdout: "No integration steps configured for this pipeline".into(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }],
+                checks: vec![thrum_core::task::CheckResult::simple(
+                    "no_integration_steps",
+                    true,
+                    "No integration steps configured for this pipeline",
+                    "",
+                    0,
+                )],
                 passed: true,
                 duration_secs: 0.0,
             }

@@ -3,6 +3,25 @@ use crate::task::{AsilLevel, RepoName};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Which gate checks to run for a repository.
+///
+/// Defaults to `["cargo_fmt", "cargo_clippy", "cargo_test"]` — the original
+/// minimum viable harness. Repos can opt in to additional checks:
+/// - `cargo_audit`: scan for known vulnerabilities (CVSS >= 7.0 fails gate)
+/// - `cargo_deny`: license policy, banned crates, duplicate detection
+/// - `cargo_mutants`: mutation testing on changed files (opt-in)
+pub const DEFAULT_CHECKS: &[&str] = &["cargo_fmt", "cargo_clippy", "cargo_test"];
+
+/// All recognised check names for validation.
+pub const ALL_KNOWN_CHECKS: &[&str] = &[
+    "cargo_fmt",
+    "cargo_clippy",
+    "cargo_test",
+    "cargo_audit",
+    "cargo_deny",
+    "cargo_mutants",
+];
+
 /// Configuration for a managed repository.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoConfig {
@@ -23,6 +42,61 @@ pub struct RepoConfig {
     /// CI integration configuration (opt-in).
     #[serde(default)]
     pub ci: Option<CIConfig>,
+    /// Which gate checks to run for Gate 1 (Quality).
+    ///
+    /// Defaults to `["cargo_fmt", "cargo_clippy", "cargo_test"]`.
+    /// Add `"cargo_audit"`, `"cargo_deny"`, `"cargo_mutants"` to expand the harness.
+    #[serde(default = "default_checks")]
+    pub checks: Vec<String>,
+    /// Configuration for cargo-mutants (mutation testing).
+    /// Only used when `"cargo_mutants"` is in the `checks` list.
+    #[serde(default)]
+    pub mutants: Option<MutantsConfig>,
+}
+
+pub fn default_checks() -> Vec<String> {
+    DEFAULT_CHECKS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Configuration for cargo-mutants (mutation testing).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct MutantsConfig {
+    /// Only test mutations in files changed by the current task (default: true).
+    #[serde(default = "default_changed_only")]
+    pub changed_files_only: bool,
+    /// Maximum mutation survival rate before the check warns (percentage, 0-100).
+    /// Default: 20.0 (warn if > 20% of mutations survive).
+    #[serde(default = "default_max_survival_rate")]
+    pub max_survival_rate: f64,
+    /// Extra arguments to pass to cargo-mutants.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Timeout per mutant in seconds (default: 60).
+    #[serde(default = "default_mutant_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_changed_only() -> bool {
+    true
+}
+
+fn default_max_survival_rate() -> f64 {
+    20.0
+}
+
+fn default_mutant_timeout() -> u64 {
+    60
+}
+
+impl Default for MutantsConfig {
+    fn default() -> Self {
+        Self {
+            changed_files_only: default_changed_only(),
+            max_survival_rate: default_max_survival_rate(),
+            extra_args: Vec::new(),
+            timeout_secs: default_mutant_timeout(),
+        }
+    }
 }
 
 /// CI integration configuration for a repository.
@@ -134,6 +208,8 @@ mod tests {
             claude_md: None,
             safety_target: None,
             ci: None,
+            checks: default_checks(),
+            mutants: None,
         }
     }
 
@@ -251,5 +327,98 @@ mod tests {
         let ci = overridden.ci.unwrap();
         assert_eq!(ci.poll_interval_secs, 30);
         assert_eq!(ci.max_ci_retries, 5);
+    }
+
+    // ─── Gate checks configurability tests ──────────────────────────────
+
+    #[test]
+    fn default_checks_are_fmt_clippy_test() {
+        let config = test_repo_config();
+        assert_eq!(
+            config.checks,
+            vec!["cargo_fmt", "cargo_clippy", "cargo_test"]
+        );
+    }
+
+    #[test]
+    fn expanded_checks_from_toml() {
+        let toml_str = r#"
+            name = "myrepo"
+            path = "/tmp/myrepo"
+            build_cmd = "cargo build"
+            test_cmd = "cargo test"
+            lint_cmd = "cargo clippy"
+            fmt_cmd = "cargo fmt --check"
+            checks = ["cargo_fmt", "cargo_clippy", "cargo_test", "cargo_audit", "cargo_deny"]
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.checks.len(), 5);
+        assert!(config.checks.contains(&"cargo_audit".to_string()));
+        assert!(config.checks.contains(&"cargo_deny".to_string()));
+    }
+
+    #[test]
+    fn mutants_config_from_toml() {
+        let toml_str = r#"
+            name = "myrepo"
+            path = "/tmp/myrepo"
+            build_cmd = "cargo build"
+            test_cmd = "cargo test"
+            lint_cmd = "cargo clippy"
+            fmt_cmd = "cargo fmt --check"
+            checks = ["cargo_fmt", "cargo_clippy", "cargo_test", "cargo_mutants"]
+
+            [mutants]
+            changed_files_only = true
+            max_survival_rate = 15.0
+            timeout_secs = 120
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        assert!(config.checks.contains(&"cargo_mutants".to_string()));
+        let mutants = config.mutants.unwrap();
+        assert!(mutants.changed_files_only);
+        assert!((mutants.max_survival_rate - 15.0).abs() < f64::EPSILON);
+        assert_eq!(mutants.timeout_secs, 120);
+    }
+
+    #[test]
+    fn mutants_config_defaults() {
+        let mc = MutantsConfig::default();
+        assert!(mc.changed_files_only);
+        assert!((mc.max_survival_rate - 20.0).abs() < f64::EPSILON);
+        assert_eq!(mc.timeout_secs, 60);
+        assert!(mc.extra_args.is_empty());
+    }
+
+    #[test]
+    fn checks_default_when_omitted_from_toml() {
+        let toml_str = r#"
+            name = "myrepo"
+            path = "/tmp/myrepo"
+            build_cmd = "cargo build"
+            test_cmd = "cargo test"
+            lint_cmd = "cargo clippy"
+            fmt_cmd = "cargo fmt --check"
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            config.checks,
+            vec!["cargo_fmt", "cargo_clippy", "cargo_test"],
+            "omitted checks should default to the basic three"
+        );
+    }
+
+    #[test]
+    fn with_work_dir_preserves_checks() {
+        let mut config = test_repo_config();
+        config.checks = vec![
+            "cargo_fmt".into(),
+            "cargo_clippy".into(),
+            "cargo_test".into(),
+            "cargo_audit".into(),
+        ];
+        let overridden = config.with_work_dir(PathBuf::from("/worktree"));
+        assert_eq!(overridden.checks.len(), 4);
+        assert!(overridden.checks.contains(&"cargo_audit".to_string()));
     }
 }

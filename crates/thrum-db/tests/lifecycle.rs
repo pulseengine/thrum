@@ -15,13 +15,7 @@ fn test_db() -> redb::Database {
 fn passing_gate(level: GateLevel) -> GateReport {
     GateReport {
         level,
-        checks: vec![CheckResult {
-            name: "test_check".into(),
-            passed: true,
-            stdout: "all good".into(),
-            stderr: String::new(),
-            exit_code: 0,
-        }],
+        checks: vec![CheckResult::simple("test_check", true, "all good", "", 0)],
         passed: true,
         duration_secs: 1.0,
     }
@@ -31,13 +25,13 @@ fn passing_gate(level: GateLevel) -> GateReport {
 fn failing_gate(level: GateLevel) -> GateReport {
     GateReport {
         level,
-        checks: vec![CheckResult {
-            name: "test_check".into(),
-            passed: false,
-            stdout: String::new(),
-            stderr: "assertion failed".into(),
-            exit_code: 1,
-        }],
+        checks: vec![CheckResult::simple(
+            "test_check",
+            false,
+            "",
+            "assertion failed",
+            1,
+        )],
         passed: false,
         duration_secs: 0.5,
     }
@@ -539,7 +533,7 @@ fn ci_config_opt_in() {
     use std::path::PathBuf;
     use thrum_core::repo::{CIConfig, RepoConfig};
 
-    // Default repo config: no CI section → ci is None
+    // Default repo config: no CI section -> ci is None
     let config = RepoConfig {
         name: RepoName::new("my-project"),
         path: PathBuf::from("/tmp/test"),
@@ -552,6 +546,8 @@ fn ci_config_opt_in() {
         claude_md: None,
         safety_target: None,
         ci: None,
+        checks: thrum_core::repo::default_checks(),
+        mutants: None,
     };
 
     // When ci is None, CI is disabled (opt-in)

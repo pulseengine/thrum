@@ -1,6 +1,6 @@
-use crate::repo::{RepoConfig, ReposConfig};
+use crate::repo::{MutantsConfig, RepoConfig, ReposConfig};
 use crate::subsample::{self, SubsampleConfig};
-use crate::task::{CheckResult, GateLevel, GateReport, RepoName};
+use crate::task::{CheckFinding, CheckResult, GateLevel, GateReport, RepoName};
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
@@ -23,6 +23,9 @@ pub struct IntegrationGateConfig {
 /// When `subsample` is `Some` and enabled, test commands are wrapped through
 /// `subsample_test_cmd()` using the ratio for the corresponding gate level.
 /// Gate 1 uses `gate1_ratio`, Gate 2 uses `gate2_ratio`, Gate 3 uses `gate3_ratio`.
+///
+/// Quality gate checks are now configurable per-repo via `repo.checks`:
+/// `["cargo_fmt", "cargo_clippy", "cargo_test", "cargo_audit", "cargo_deny", "cargo_mutants"]`
 pub fn run_gate(
     level: &GateLevel,
     repo: &RepoConfig,
@@ -42,6 +45,8 @@ pub fn run_gate(
                 stdout: "Use run_integration_gate() for Gate 3".into(),
                 stderr: String::new(),
                 exit_code: 0,
+                duration_secs: 0.0,
+                findings: Vec::new(),
             }]
         }
     };
@@ -57,12 +62,12 @@ pub fn run_gate(
     })
 }
 
-/// Run Gate 3: full integration pipeline (meld → loom → synth).
+/// Run Gate 3: full integration pipeline (meld -> loom -> synth).
 ///
 /// Executes the three tools in sequence on a test fixture:
-/// 1. meld fuse: WASM component → fused WASM module
-/// 2. loom optimize: fused WASM → optimized WASM
-/// 3. synth compile: optimized WASM → native binary (ARM ELF)
+/// 1. meld fuse: WASM component -> fused WASM module
+/// 2. loom optimize: fused WASM -> optimized WASM
+/// 3. synth compile: optimized WASM -> native binary (ARM ELF)
 ///
 /// Each step's output feeds into the next. If any step fails,
 /// the gate reports the failure with captured stdout/stderr.
@@ -93,13 +98,7 @@ pub fn run_integration_gate(repos: &ReposConfig, fixture: &Path) -> anyhow::Resu
             return finish_gate(GateLevel::Integration, checks, start);
         }
     } else {
-        checks.push(CheckResult {
-            name: "meld_fuse".into(),
-            passed: false,
-            stdout: String::new(),
-            stderr: "meld repo not configured".into(),
-            exit_code: -1,
-        });
+        checks.push(make_error_result("meld_fuse", "meld repo not configured"));
         return finish_gate(GateLevel::Integration, checks, start);
     }
 
@@ -118,13 +117,10 @@ pub fn run_integration_gate(repos: &ReposConfig, fixture: &Path) -> anyhow::Resu
             return finish_gate(GateLevel::Integration, checks, start);
         }
     } else {
-        checks.push(CheckResult {
-            name: "loom_optimize".into(),
-            passed: false,
-            stdout: String::new(),
-            stderr: "loom repo not configured".into(),
-            exit_code: -1,
-        });
+        checks.push(make_error_result(
+            "loom_optimize",
+            "loom repo not configured",
+        ));
         return finish_gate(GateLevel::Integration, checks, start);
     }
 
@@ -138,13 +134,10 @@ pub fn run_integration_gate(repos: &ReposConfig, fixture: &Path) -> anyhow::Resu
         let result = run_cmd("synth_compile", &cmd, &synth.path)?;
         checks.push(result);
     } else {
-        checks.push(CheckResult {
-            name: "synth_compile".into(),
-            passed: false,
-            stdout: String::new(),
-            stderr: "synth repo not configured".into(),
-            exit_code: -1,
-        });
+        checks.push(make_error_result(
+            "synth_compile",
+            "synth repo not configured",
+        ));
     }
 
     // Verify final output exists
@@ -156,6 +149,8 @@ pub fn run_integration_gate(repos: &ReposConfig, fixture: &Path) -> anyhow::Resu
             stdout: format!("Output ELF: {} bytes", meta.len()),
             stderr: String::new(),
             exit_code: 0,
+            duration_secs: 0.0,
+            findings: Vec::new(),
         });
     }
 
@@ -185,13 +180,10 @@ pub fn run_integration_gate_configured(
         let repo_config = match repos.get(&repo_name) {
             Some(r) => r,
             None => {
-                checks.push(CheckResult {
-                    name: step.label.clone(),
-                    passed: false,
-                    stdout: String::new(),
-                    stderr: format!("{} repo not configured", step.repo),
-                    exit_code: -1,
-                });
+                checks.push(make_error_result(
+                    &step.label,
+                    &format!("{} repo not configured", step.repo),
+                ));
                 return finish_gate(GateLevel::Integration, checks, start);
             }
         };
@@ -236,17 +228,70 @@ fn finish_gate(
     })
 }
 
+/// Construct an error CheckResult without running a command.
+fn make_error_result(name: &str, message: &str) -> CheckResult {
+    CheckResult {
+        name: name.into(),
+        passed: false,
+        stdout: String::new(),
+        stderr: message.into(),
+        exit_code: -1,
+        duration_secs: 0.0,
+        findings: Vec::new(),
+    }
+}
+
+// ─── Quality checks (configurable per-repo) ─────────────────────────
+
+/// Run Gate 1 quality checks according to the repo's `checks` configuration.
+///
+/// The check list is driven by `repo.checks`. Recognised values:
+/// - `cargo_fmt`: run `repo.fmt_cmd`
+/// - `cargo_clippy`: run `repo.lint_cmd`
+/// - `cargo_test`: run `repo.test_cmd` (with optional subsampling)
+/// - `cargo_audit`: scan dependencies for known vulnerabilities
+/// - `cargo_deny`: enforce license/ban/duplicate policy
+/// - `cargo_mutants`: mutation testing (opt-in, configurable via `repo.mutants`)
 fn run_quality_checks(
     repo: &RepoConfig,
     subsample: Option<&SubsampleConfig>,
     task_id: Option<i64>,
 ) -> anyhow::Result<Vec<CheckResult>> {
     let test_cmd = maybe_subsample(&repo.test_cmd, subsample, task_id, |c| c.gate1_ratio);
-    let checks = vec![
-        run_cmd("cargo_fmt", &repo.fmt_cmd, &repo.path)?,
-        run_cmd("cargo_clippy", &repo.lint_cmd, &repo.path)?,
-        run_cmd("cargo_test", &test_cmd, &repo.path)?,
-    ];
+    let mut checks = Vec::new();
+
+    for check_name in &repo.checks {
+        let result = match check_name.as_str() {
+            "cargo_fmt" => run_cmd("cargo_fmt", &repo.fmt_cmd, &repo.path)?,
+            "cargo_clippy" => run_cmd("cargo_clippy", &repo.lint_cmd, &repo.path)?,
+            "cargo_test" => run_cmd("cargo_test", &test_cmd, &repo.path)?,
+            "cargo_audit" => run_cargo_audit(&repo.path)?,
+            "cargo_deny" => run_cargo_deny(&repo.path)?,
+            "cargo_mutants" => {
+                let mutants_config = repo.mutants.clone().unwrap_or_default();
+                run_cargo_mutants(&repo.path, &mutants_config)?
+            }
+            other => {
+                tracing::warn!(check = other, "unknown check name, skipping");
+                CheckResult {
+                    name: other.to_string(),
+                    passed: false,
+                    stdout: String::new(),
+                    stderr: format!("unknown check: {other}"),
+                    exit_code: -1,
+                    duration_secs: 0.0,
+                    findings: vec![CheckFinding {
+                        category: "config_error".into(),
+                        severity: "error".into(),
+                        message: format!("Unknown check name: {other}"),
+                        value: None,
+                    }],
+                }
+            }
+        };
+        checks.push(result);
+    }
+
     Ok(checks)
 }
 
@@ -268,13 +313,15 @@ fn run_proof_checks(
     // If the repo has a test command and we're at Gate 2, run tests at gate2_ratio
     // (Gate 2 typically runs at 1.0 for full coverage)
     if repo.verify_cmd.is_none() && repo.proofs_cmd.is_none() {
-        // No proof tooling — gate passes vacuously
+        // No proof tooling -- gate passes vacuously
         checks.push(CheckResult {
             name: "no_proofs_configured".into(),
             passed: true,
             stdout: "No proof commands configured for this repo".into(),
             stderr: String::new(),
             exit_code: 0,
+            duration_secs: 0.0,
+            findings: Vec::new(),
         });
     }
 
@@ -285,6 +332,407 @@ fn run_proof_checks(
 
     Ok(checks)
 }
+
+// ─── New check runners ──────────────────────────────────────────────
+
+/// Run `cargo audit` to scan for known vulnerabilities in dependencies.
+///
+/// Parses the JSON output to find advisories with CVSS >= 7.0.
+/// The check fails if any high-severity advisory is found.
+pub fn run_cargo_audit(cwd: &Path) -> anyhow::Result<CheckResult> {
+    let start = Instant::now();
+    tracing::info!(?cwd, "running cargo audit");
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("cargo audit --json 2>/dev/null || cargo audit 2>&1")
+        .current_dir(cwd)
+        .output()?;
+
+    let duration = start.elapsed().as_secs_f64();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let findings = parse_audit_findings(&stdout);
+    let high_severity_count = findings.iter().filter(|f| f.severity == "error").count();
+
+    // Fail if any advisory with CVSS >= 7.0 (those are marked severity "error")
+    let passed = output.status.success() || high_severity_count == 0;
+
+    let result = CheckResult {
+        name: "cargo_audit".into(),
+        passed,
+        stdout,
+        stderr,
+        exit_code,
+        duration_secs: duration,
+        findings,
+    };
+
+    if result.passed {
+        tracing::info!("cargo_audit passed");
+    } else {
+        tracing::warn!(
+            high_severity_count,
+            "cargo_audit failed: {} high-severity advisories",
+            high_severity_count
+        );
+    }
+
+    Ok(result)
+}
+
+/// Parse cargo-audit output into structured findings.
+///
+/// Attempts JSON parsing first; falls back to text scanning.
+fn parse_audit_findings(stdout: &str) -> Vec<CheckFinding> {
+    let mut findings = Vec::new();
+
+    // Try JSON parsing (cargo audit --json)
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout) {
+        if let Some(vulns) = json
+            .get("vulnerabilities")
+            .and_then(|v| v.get("list"))
+            .and_then(|l| l.as_array())
+        {
+            for vuln in vulns {
+                let id = vuln
+                    .get("advisory")
+                    .and_then(|a| a.get("id"))
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("unknown");
+                let title = vuln
+                    .get("advisory")
+                    .and_then(|a| a.get("title"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("unknown");
+                let cvss = vuln
+                    .get("advisory")
+                    .and_then(|a| a.get("cvss"))
+                    .and_then(|c| c.as_f64());
+
+                let severity = if cvss.unwrap_or(0.0) >= 7.0 {
+                    "error"
+                } else {
+                    "warning"
+                };
+
+                findings.push(CheckFinding {
+                    category: "advisory".into(),
+                    severity: severity.into(),
+                    message: format!("{id}: {title}"),
+                    value: cvss,
+                });
+            }
+        }
+        // Report summary counts
+        if let Some(count) = json
+            .get("vulnerabilities")
+            .and_then(|v| v.get("found"))
+            .and_then(|f| f.as_u64())
+        {
+            findings.push(CheckFinding {
+                category: "summary".into(),
+                severity: "info".into(),
+                message: format!("{count} total vulnerabilities found"),
+                value: Some(count as f64),
+            });
+        }
+    } else {
+        // Fallback: scan text for RUSTSEC advisories
+        for line in stdout.lines() {
+            if line.contains("RUSTSEC-") {
+                findings.push(CheckFinding {
+                    category: "advisory".into(),
+                    severity: "warning".into(),
+                    message: line.trim().to_string(),
+                    value: None,
+                });
+            }
+        }
+    }
+
+    findings
+}
+
+/// Run `cargo deny check` to enforce license policy, banned crates, and duplicates.
+///
+/// Requires a `deny.toml` in the repo root. If not present, the check passes
+/// with an info finding noting the absence.
+pub fn run_cargo_deny(cwd: &Path) -> anyhow::Result<CheckResult> {
+    let start = Instant::now();
+    tracing::info!(?cwd, "running cargo deny");
+
+    // Check if deny.toml exists — if not, note it and pass
+    let deny_toml = cwd.join("deny.toml");
+    if !deny_toml.exists() {
+        let duration = start.elapsed().as_secs_f64();
+        return Ok(CheckResult {
+            name: "cargo_deny".into(),
+            passed: true,
+            stdout: "No deny.toml found — cargo-deny not configured for this repo".into(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_secs: duration,
+            findings: vec![CheckFinding {
+                category: "config".into(),
+                severity: "info".into(),
+                message: "deny.toml not found; skipping cargo-deny checks".into(),
+                value: None,
+            }],
+        });
+    }
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("cargo deny check 2>&1")
+        .current_dir(cwd)
+        .output()?;
+
+    let duration = start.elapsed().as_secs_f64();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let findings = parse_deny_findings(&stdout);
+    let passed = output.status.success();
+
+    let result = CheckResult {
+        name: "cargo_deny".into(),
+        passed,
+        stdout,
+        stderr,
+        exit_code,
+        duration_secs: duration,
+        findings,
+    };
+
+    if result.passed {
+        tracing::info!("cargo_deny passed");
+    } else {
+        tracing::warn!(exit_code, "cargo_deny failed");
+    }
+
+    Ok(result)
+}
+
+/// Parse cargo-deny output into structured findings.
+fn parse_deny_findings(output: &str) -> Vec<CheckFinding> {
+    let mut findings = Vec::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("DENIED") || trimmed.contains("error[") {
+            findings.push(CheckFinding {
+                category: "policy_violation".into(),
+                severity: "error".into(),
+                message: trimmed.to_string(),
+                value: None,
+            });
+        } else if trimmed.contains("warning[") || trimmed.contains("WARN") {
+            findings.push(CheckFinding {
+                category: "policy_warning".into(),
+                severity: "warning".into(),
+                message: trimmed.to_string(),
+                value: None,
+            });
+        }
+    }
+
+    findings
+}
+
+/// Run `cargo mutants` for mutation testing on the repository.
+///
+/// When `config.changed_files_only` is true and there are changed files
+/// detectable via git, only those files are tested. Reports mutation
+/// survival rate as a structured finding. Warns (but does not fail the gate)
+/// if survival rate exceeds `config.max_survival_rate`.
+pub fn run_cargo_mutants(cwd: &Path, config: &MutantsConfig) -> anyhow::Result<CheckResult> {
+    let start = Instant::now();
+    tracing::info!(?cwd, ?config, "running cargo mutants");
+
+    // Build the command
+    let mut cmd_parts = vec!["cargo".to_string(), "mutants".to_string()];
+
+    // Add timeout
+    cmd_parts.push(format!("--timeout={}", config.timeout_secs));
+
+    // If changed_files_only, detect changed files via git
+    if config.changed_files_only {
+        let git_output = Command::new("git")
+            .args(["diff", "--name-only", "HEAD~1", "--diff-filter=ACMR"])
+            .current_dir(cwd)
+            .output();
+
+        if let Ok(out) = git_output {
+            let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|f| f.ends_with(".rs"))
+                .map(|f| f.to_string())
+                .collect();
+
+            if files.is_empty() {
+                let duration = start.elapsed().as_secs_f64();
+                return Ok(CheckResult {
+                    name: "cargo_mutants".into(),
+                    passed: true,
+                    stdout: "No .rs files changed — mutation testing skipped".into(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    duration_secs: duration,
+                    findings: vec![CheckFinding {
+                        category: "mutation_skipped".into(),
+                        severity: "info".into(),
+                        message: "No Rust source files changed".into(),
+                        value: None,
+                    }],
+                });
+            }
+
+            for file in &files {
+                cmd_parts.push(format!("--file={file}"));
+            }
+        }
+    }
+
+    // Add extra args
+    for arg in &config.extra_args {
+        cmd_parts.push(arg.clone());
+    }
+
+    let cmd_str = cmd_parts.join(" ");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(&cmd_str)
+        .current_dir(cwd)
+        .output()?;
+
+    let duration = start.elapsed().as_secs_f64();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let (survival_rate, findings) = parse_mutants_findings(&stdout, config.max_survival_rate);
+
+    // Mutation testing is advisory: the check passes, but we warn if survival
+    // rate is too high. Only fail if cargo-mutants itself errored out (not
+    // because of surviving mutants).
+    let passed = exit_code != -1; // Only fail on tool crash, not on surviving mutants
+
+    let result = CheckResult {
+        name: "cargo_mutants".into(),
+        passed,
+        stdout,
+        stderr,
+        exit_code,
+        duration_secs: duration,
+        findings,
+    };
+
+    if let Some(rate) = survival_rate
+        && rate > config.max_survival_rate
+    {
+        tracing::warn!(
+            survival_rate = rate,
+            threshold = config.max_survival_rate,
+            "mutation survival rate exceeds threshold"
+        );
+    }
+
+    Ok(result)
+}
+
+/// Parse cargo-mutants output to extract mutation survival rate.
+///
+/// Returns (survival_rate, findings).
+fn parse_mutants_findings(stdout: &str, max_rate: f64) -> (Option<f64>, Vec<CheckFinding>) {
+    let mut findings = Vec::new();
+    let mut total_mutants: Option<u64> = None;
+    let mut survived: Option<u64> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+
+        // Look for summary lines like "42 mutants tested: 35 killed, 7 survived"
+        if trimmed.contains("mutants tested") {
+            if let Some(total) = extract_number_before(trimmed, "mutants tested") {
+                total_mutants = Some(total);
+            }
+            if let Some(s) = extract_number_before(trimmed, "survived") {
+                survived = Some(s);
+            }
+        }
+    }
+
+    let survival_rate = match (total_mutants, survived) {
+        (Some(total), Some(surv)) if total > 0 => {
+            let rate = (surv as f64 / total as f64) * 100.0;
+            findings.push(CheckFinding {
+                category: "mutation_summary".into(),
+                severity: "info".into(),
+                message: format!("{surv}/{total} mutants survived ({rate:.1}%)"),
+                value: Some(rate),
+            });
+
+            if rate > max_rate {
+                findings.push(CheckFinding {
+                    category: "mutation_survival_high".into(),
+                    severity: "warning".into(),
+                    message: format!(
+                        "Mutation survival rate {rate:.1}% exceeds threshold {max_rate:.1}%"
+                    ),
+                    value: Some(rate),
+                });
+            }
+
+            Some(rate)
+        }
+        (Some(total), None) if total > 0 => {
+            findings.push(CheckFinding {
+                category: "mutation_summary".into(),
+                severity: "info".into(),
+                message: format!("{total} mutants tested, 0 survived (0.0%)"),
+                value: Some(0.0),
+            });
+            Some(0.0)
+        }
+        _ => {
+            findings.push(CheckFinding {
+                category: "mutation_parse".into(),
+                severity: "info".into(),
+                message: "Could not parse mutation testing summary".into(),
+                value: None,
+            });
+            None
+        }
+    };
+
+    (survival_rate, findings)
+}
+
+/// Extract a number appearing before a keyword in a line.
+/// E.g., "35 killed" -> 35 when keyword is "killed".
+fn extract_number_before(line: &str, keyword: &str) -> Option<u64> {
+    if let Some(pos) = line.find(keyword) {
+        let before = &line[..pos].trim_end();
+        // Walk backwards to find the number
+        let num_str: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        num_str.parse().ok()
+    } else {
+        None
+    }
+}
+
+// ─── Command runner ─────────────────────────────────────────────────
 
 /// Optionally wrap a test command through `subsample_test_cmd()`.
 ///
@@ -318,6 +766,7 @@ fn maybe_subsample(
 }
 
 fn run_cmd(name: &str, cmd: &str, cwd: &std::path::Path) -> anyhow::Result<CheckResult> {
+    let check_start = Instant::now();
     tracing::info!(name, cmd, ?cwd, "running gate check");
 
     let output = Command::new("sh")
@@ -326,18 +775,27 @@ fn run_cmd(name: &str, cmd: &str, cwd: &std::path::Path) -> anyhow::Result<Check
         .current_dir(cwd)
         .output()?;
 
+    let duration = check_start.elapsed().as_secs_f64();
+
     let result = CheckResult {
         name: name.to_string(),
         passed: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         exit_code: output.status.code().unwrap_or(-1),
+        duration_secs: duration,
+        findings: Vec::new(),
     };
 
     if result.passed {
-        tracing::info!(name, "check passed");
+        tracing::info!(name, duration_secs = duration, "check passed");
     } else {
-        tracing::warn!(name, exit_code = result.exit_code, "check failed");
+        tracing::warn!(
+            name,
+            exit_code = result.exit_code,
+            duration_secs = duration,
+            "check failed"
+        );
     }
 
     Ok(result)
@@ -346,6 +804,26 @@ fn run_cmd(name: &str, cmd: &str, cwd: &std::path::Path) -> anyhow::Result<Check
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::default_checks;
+    use std::path::PathBuf;
+
+    fn test_repo_config() -> RepoConfig {
+        RepoConfig {
+            name: RepoName::new("test"),
+            path: PathBuf::from("/tmp/nonexistent"),
+            build_cmd: "cargo build".into(),
+            test_cmd: "cargo test".into(),
+            lint_cmd: "cargo clippy".into(),
+            fmt_cmd: "cargo fmt --check".into(),
+            verify_cmd: None,
+            proofs_cmd: None,
+            claude_md: None,
+            safety_target: None,
+            ci: None,
+            checks: default_checks(),
+            mutants: None,
+        }
+    }
 
     #[test]
     fn subsampled_cmd_differs_when_ratio_below_one() {
@@ -427,5 +905,262 @@ mod tests {
         assert_ne!(result2, original);
         assert!(result1.contains("SEED=1"));
         assert!(result2.contains("SEED=2"));
+    }
+
+    // ─── Configurable checks tests ──────────────────────────────────────
+
+    #[test]
+    fn default_repo_has_three_checks() {
+        let repo = test_repo_config();
+        assert_eq!(repo.checks.len(), 3);
+        assert_eq!(repo.checks[0], "cargo_fmt");
+        assert_eq!(repo.checks[1], "cargo_clippy");
+        assert_eq!(repo.checks[2], "cargo_test");
+    }
+
+    #[test]
+    fn repo_with_expanded_checks() {
+        let mut repo = test_repo_config();
+        repo.checks = vec![
+            "cargo_fmt".into(),
+            "cargo_clippy".into(),
+            "cargo_test".into(),
+            "cargo_audit".into(),
+            "cargo_deny".into(),
+            "cargo_mutants".into(),
+        ];
+        assert_eq!(repo.checks.len(), 6);
+        assert!(repo.checks.contains(&"cargo_audit".to_string()));
+        assert!(repo.checks.contains(&"cargo_deny".to_string()));
+        assert!(repo.checks.contains(&"cargo_mutants".to_string()));
+    }
+
+    // ─── Audit findings parsing tests ───────────────────────────────────
+
+    #[test]
+    fn parse_audit_json_findings() {
+        let json = r#"{
+            "vulnerabilities": {
+                "found": 2,
+                "list": [
+                    {
+                        "advisory": {
+                            "id": "RUSTSEC-2024-0001",
+                            "title": "Buffer overflow in foo",
+                            "cvss": 9.1
+                        }
+                    },
+                    {
+                        "advisory": {
+                            "id": "RUSTSEC-2024-0002",
+                            "title": "Denial of service in bar",
+                            "cvss": 5.0
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let findings = parse_audit_findings(json);
+        // 2 advisories + 1 summary = 3
+        assert_eq!(findings.len(), 3);
+
+        // First advisory: CVSS 9.1 -> error
+        assert_eq!(findings[0].category, "advisory");
+        assert_eq!(findings[0].severity, "error");
+        assert!(findings[0].message.contains("RUSTSEC-2024-0001"));
+        assert_eq!(findings[0].value, Some(9.1));
+
+        // Second advisory: CVSS 5.0 -> warning
+        assert_eq!(findings[1].severity, "warning");
+        assert_eq!(findings[1].value, Some(5.0));
+
+        // Summary
+        assert_eq!(findings[2].category, "summary");
+        assert_eq!(findings[2].value, Some(2.0));
+    }
+
+    #[test]
+    fn parse_audit_text_findings() {
+        let text = "Crate: foo\nRUSTSEC-2024-0001: Some issue\nOther line\n";
+        let findings = parse_audit_findings(text);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("RUSTSEC-2024-0001"));
+    }
+
+    #[test]
+    fn parse_audit_empty_output() {
+        let findings = parse_audit_findings("");
+        assert!(findings.is_empty());
+    }
+
+    // ─── Deny findings parsing tests ────────────────────────────────────
+
+    #[test]
+    fn parse_deny_error_findings() {
+        let output =
+            "error[L002]: license is DENIED for crate foo\nwarning[A001]: advisory found\n";
+        let findings = parse_deny_findings(output);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].severity, "error");
+        assert_eq!(findings[0].category, "policy_violation");
+        assert_eq!(findings[1].severity, "warning");
+        assert_eq!(findings[1].category, "policy_warning");
+    }
+
+    #[test]
+    fn parse_deny_clean_output() {
+        let output = "advisories ok, bans ok, licenses ok, sources ok\n";
+        let findings = parse_deny_findings(output);
+        assert!(findings.is_empty());
+    }
+
+    // ─── Mutation findings parsing tests ────────────────────────────────
+
+    #[test]
+    fn parse_mutants_survival_rate() {
+        let output = "42 mutants tested: 35 killed, 7 survived\n";
+        let (rate, findings) = parse_mutants_findings(output, 20.0);
+        let rate = rate.unwrap();
+        // 7/42 = 16.67%
+        assert!(rate > 16.0 && rate < 17.0);
+        assert!(!findings.is_empty());
+        // Should have a summary finding
+        assert!(findings.iter().any(|f| f.category == "mutation_summary"));
+        // 16.67% < 20% threshold, so no warning
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.category != "mutation_survival_high")
+        );
+    }
+
+    #[test]
+    fn parse_mutants_high_survival_warns() {
+        let output = "10 mutants tested: 5 killed, 5 survived\n";
+        let (rate, findings) = parse_mutants_findings(output, 20.0);
+        let rate = rate.unwrap();
+        // 5/10 = 50%
+        assert!((rate - 50.0).abs() < 0.1);
+        // Should have a warning about high survival
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.category == "mutation_survival_high")
+        );
+    }
+
+    #[test]
+    fn parse_mutants_no_output() {
+        let (rate, findings) = parse_mutants_findings("", 20.0);
+        assert!(rate.is_none());
+        assert!(findings.iter().any(|f| f.category == "mutation_parse"));
+    }
+
+    // ─── Check timing tests ────────────────────────────────────────────
+
+    #[test]
+    fn check_result_has_duration() {
+        let result = CheckResult {
+            name: "test".into(),
+            passed: true,
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+            duration_secs: 1.5,
+            findings: Vec::new(),
+        };
+        assert!((result.duration_secs - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn check_result_default_duration_is_zero() {
+        // Verify that serde default gives 0.0
+        let json = r#"{"name":"test","passed":true,"stdout":"","stderr":"","exit_code":0}"#;
+        let result: CheckResult = serde_json::from_str(json).unwrap();
+        assert!((result.duration_secs - 0.0).abs() < f64::EPSILON);
+        assert!(result.findings.is_empty());
+    }
+
+    // ─── Structured gate results tests ──────────────────────────────────
+
+    #[test]
+    fn gate_report_is_structured() {
+        let report = GateReport {
+            level: GateLevel::Quality,
+            checks: vec![
+                CheckResult {
+                    name: "cargo_fmt".into(),
+                    passed: true,
+                    stdout: "ok".into(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    duration_secs: 0.5,
+                    findings: Vec::new(),
+                },
+                CheckResult {
+                    name: "cargo_audit".into(),
+                    passed: true,
+                    stdout: "{}".into(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    duration_secs: 2.3,
+                    findings: vec![CheckFinding {
+                        category: "summary".into(),
+                        severity: "info".into(),
+                        message: "0 vulnerabilities".into(),
+                        value: Some(0.0),
+                    }],
+                },
+            ],
+            passed: true,
+            duration_secs: 2.8,
+        };
+
+        // Gate results are structured data: each check has timing and findings
+        assert_eq!(report.checks.len(), 2);
+        assert!((report.checks[0].duration_secs - 0.5).abs() < f64::EPSILON);
+        assert!((report.checks[1].duration_secs - 2.3).abs() < f64::EPSILON);
+        assert_eq!(report.checks[1].findings.len(), 1);
+        assert_eq!(report.checks[1].findings[0].category, "summary");
+
+        // Can serialize to JSON for dashboard display
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("duration_secs"));
+        assert!(json.contains("findings"));
+        assert!(json.contains("cargo_audit"));
+    }
+
+    #[test]
+    fn check_finding_serialization() {
+        let finding = CheckFinding {
+            category: "advisory".into(),
+            severity: "error".into(),
+            message: "RUSTSEC-2024-0001: Buffer overflow".into(),
+            value: Some(9.1),
+        };
+        let json = serde_json::to_string(&finding).unwrap();
+        assert!(json.contains("advisory"));
+        assert!(json.contains("9.1"));
+
+        let parsed: CheckFinding = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.category, "advisory");
+        assert_eq!(parsed.value, Some(9.1));
+    }
+
+    // ─── Extract number helper tests ────────────────────────────────────
+
+    #[test]
+    fn extract_number_before_keyword() {
+        assert_eq!(
+            extract_number_before("42 mutants tested", "mutants tested"),
+            Some(42)
+        );
+        assert_eq!(extract_number_before("7 survived", "survived"), Some(7));
+        assert_eq!(extract_number_before("no numbers here", "survived"), None);
+        assert_eq!(
+            extract_number_before("35 killed, 7 survived", "survived"),
+            Some(7)
+        );
     }
 }

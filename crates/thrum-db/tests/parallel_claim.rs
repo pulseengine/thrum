@@ -115,13 +115,7 @@ fn claim_category_priority() {
     failed.status = TaskStatus::Gate1Failed {
         report: GateReport {
             level: GateLevel::Quality,
-            checks: vec![CheckResult {
-                name: "test".into(),
-                passed: false,
-                stdout: String::new(),
-                stderr: "fail".into(),
-                exit_code: 1,
-            }],
+            checks: vec![CheckResult::simple("test", false, "", "fail", 1)],
             passed: false,
             duration_secs: 0.5,
         },

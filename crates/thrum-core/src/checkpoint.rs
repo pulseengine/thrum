@@ -166,13 +166,7 @@ mod tests {
     fn sample_gate_report(level: GateLevel) -> GateReport {
         GateReport {
             level,
-            checks: vec![CheckResult {
-                name: "test".into(),
-                passed: true,
-                stdout: "ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
+            checks: vec![CheckResult::simple("test", true, "ok", "", 0)],
             passed: true,
             duration_secs: 1.5,
         }

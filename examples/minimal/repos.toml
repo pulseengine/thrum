@@ -12,6 +12,16 @@ lint_cmd = "cargo clippy -- -D warnings"
 fmt_cmd = "cargo fmt -- --check"
 # claude_md = "/path/to/my-project/CLAUDE.md"
 
+# Gate 1 checks (opt-in per check). Default: ["cargo_fmt", "cargo_clippy", "cargo_test"]
+# Available: cargo_fmt, cargo_clippy, cargo_test, cargo_audit, cargo_deny, cargo_mutants
+# checks = ["cargo_fmt", "cargo_clippy", "cargo_test", "cargo_audit", "cargo_deny"]
+
+# Mutation testing configuration (only used when "cargo_mutants" is in checks).
+# [repo.mutants]
+# changed_files_only = true    # Only test mutations in changed files
+# max_survival_rate = 20.0     # Warn if > 20% of mutations survive
+# timeout_secs = 60            # Timeout per mutant
+
 # CI integration (opt-in). Uncomment to enable push + PR creation after
 # local integration passes. When omitted, behavior is local merge only.
 # [repo.ci]

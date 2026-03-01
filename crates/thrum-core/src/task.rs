@@ -94,6 +94,51 @@ pub struct CheckResult {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+    /// How long this individual check took, in seconds.
+    #[serde(default)]
+    pub duration_secs: f64,
+    /// Structured findings from the check (e.g., advisory count, mutation survival rate).
+    /// Empty for simple pass/fail checks.
+    #[serde(default)]
+    pub findings: Vec<CheckFinding>,
+}
+
+impl CheckResult {
+    /// Convenience constructor for a simple pass/fail check result.
+    pub fn simple(
+        name: impl Into<String>,
+        passed: bool,
+        stdout: impl Into<String>,
+        stderr: impl Into<String>,
+        exit_code: i32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            passed,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            exit_code,
+            duration_secs: 0.0,
+            findings: Vec::new(),
+        }
+    }
+}
+
+/// A structured finding from a gate check.
+///
+/// Instead of requiring humans to parse stdout, each check can report
+/// machine-readable findings for dashboard display and trend analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckFinding {
+    /// Category of finding (e.g., "advisory", "license_violation", "mutation_survived").
+    pub category: String,
+    /// Severity: "error", "warning", "info".
+    pub severity: String,
+    /// Human-readable message.
+    pub message: String,
+    /// Optional numeric value (e.g., CVSS score, survival rate percentage).
+    #[serde(default)]
+    pub value: Option<f64>,
 }
 
 /// Summary shown at human review checkpoint.

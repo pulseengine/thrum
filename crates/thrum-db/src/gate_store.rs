@@ -85,13 +85,7 @@ mod tests {
 
         let report = GateReport {
             level: GateLevel::Quality,
-            checks: vec![CheckResult {
-                name: "cargo_test".into(),
-                passed: true,
-                stdout: "ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
+            checks: vec![CheckResult::simple("cargo_test", true, "ok", "", 0)],
             passed: true,
             duration_secs: 12.5,
         };

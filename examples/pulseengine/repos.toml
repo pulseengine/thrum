@@ -19,6 +19,14 @@ verify_cmd = "LIBRARY_PATH=/opt/homebrew/lib cargo test --release -- z3"
 proofs_cmd = "bazel build //proofs:all_proofs"
 claude_md = "/Users/r/git/loom/CLAUDE.md"
 safety_target = "AsilB"
+# Expanded gate checks: security audit + policy enforcement + mutation testing.
+checks = ["cargo_fmt", "cargo_clippy", "cargo_test", "cargo_audit", "cargo_deny", "cargo_mutants"]
+
+# Mutation testing configuration.
+[repo.mutants]
+changed_files_only = true
+max_survival_rate = 15.0
+timeout_secs = 120
 
 # CI integration: push branch + create PR after local Gate 3 passes.
 # Thrum will poll CI status and auto-merge on green, or dispatch a

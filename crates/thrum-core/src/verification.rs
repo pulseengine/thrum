@@ -91,12 +91,19 @@ impl VerificationTag {
     /// Used to map gate results back to tagged criteria.
     pub fn matching_check_names(&self) -> &'static [&'static str] {
         match self {
-            Self::Test => &["cargo_test", "test", "integration_test"],
-            Self::Lint => &["cargo_clippy", "cargo_fmt", "clippy", "fmt", "lint"],
+            Self::Test => &["cargo_test", "test", "integration_test", "cargo_mutants"],
+            Self::Lint => &[
+                "cargo_clippy",
+                "cargo_fmt",
+                "clippy",
+                "fmt",
+                "lint",
+                "cargo_deny",
+            ],
             Self::Bench => &["bench", "benchmark", "perf"],
             Self::Manual => &["manual", "review"],
             Self::Browser => &["browser", "e2e", "playwright", "cypress"],
-            Self::Security => &["security", "audit", "cargo_audit", "advisory"],
+            Self::Security => &["security", "audit", "cargo_audit", "cargo_deny", "advisory"],
         }
     }
 }
@@ -680,20 +687,8 @@ mod tests {
         ];
 
         let checks = vec![
-            crate::task::CheckResult {
-                name: "cargo_test".into(),
-                passed: true,
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            },
-            crate::task::CheckResult {
-                name: "cargo_clippy".into(),
-                passed: false,
-                stdout: String::new(),
-                stderr: "warning found".into(),
-                exit_code: 1,
-            },
+            crate::task::CheckResult::simple("cargo_test", true, "", "", 0),
+            crate::task::CheckResult::simple("cargo_clippy", false, "", "warning found", 1),
         ];
 
         let updated = map_gate_results(&criteria, &checks);
@@ -986,13 +981,7 @@ mod proptests {
                     verifications: Vec::new(),
                 })
                 .collect();
-            let checks = vec![crate::task::CheckResult {
-                name: "cargo_test".into(),
-                passed: true,
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            }];
+            let checks = vec![crate::task::CheckResult::simple("cargo_test", true, "", "", 0)];
             let mapped = map_gate_results(&criteria, &checks);
             prop_assert_eq!(mapped.len(), count);
         }

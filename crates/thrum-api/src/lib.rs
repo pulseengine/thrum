@@ -1391,20 +1391,8 @@ mod tests {
                     gate1_report: GateReport {
                         level: GateLevel::Quality,
                         checks: vec![
-                            CheckResult {
-                                name: "cargo_fmt".into(),
-                                passed: true,
-                                stdout: String::new(),
-                                stderr: String::new(),
-                                exit_code: 0,
-                            },
-                            CheckResult {
-                                name: "cargo_test".into(),
-                                passed: true,
-                                stdout: "test result: ok".into(),
-                                stderr: String::new(),
-                                exit_code: 0,
-                            },
+                            CheckResult::simple("cargo_fmt", true, "", "", 0),
+                            CheckResult::simple("cargo_test", true, "test result: ok", "", 0),
                         ],
                         passed: true,
                         duration_secs: 12.5,

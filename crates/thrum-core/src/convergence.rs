@@ -334,12 +334,8 @@ mod tests {
             level: GateLevel::Quality,
             checks: checks
                 .into_iter()
-                .map(|(name, passed, stderr)| CheckResult {
-                    name: name.to_string(),
-                    passed,
-                    stdout: String::new(),
-                    stderr: stderr.to_string(),
-                    exit_code: if passed { 0 } else { 1 },
+                .map(|(name, passed, stderr)| {
+                    CheckResult::simple(name, passed, "", stderr, if passed { 0 } else { 1 })
                 })
                 .collect(),
             passed: false,
