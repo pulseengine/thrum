@@ -121,7 +121,7 @@ fn prompt_context_injection_format() {
     );
 
     // Format as the pipeline would for injection
-    let memories = vec![error, pattern];
+    let memories = [error, pattern];
     let ctx: Vec<String> = memories.iter().map(|m| m.to_prompt_context()).collect();
     let injected = format!(
         "\n\n## Relevant context from previous sessions\n{}",
