@@ -700,6 +700,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use thrum_core::task::{CheckpointSummary, GateLevel, GateReport};
     use tower::ServiceExt;
 
     fn test_state() -> (Arc<ApiState>, tempfile::TempDir) {
@@ -1840,5 +1841,289 @@ mod tests {
         assert!(html.contains("V-Model Traceability Chain"));
         assert!(html.contains("REQ-001"));
         assert!(html.contains("vmodel-step"));
+    }
+
+    // ─── Spec API tests ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn spec_api_get_returns_none_for_new_task() {
+        let (state, _dir) = test_state();
+        // Create a task first
+        {
+            let db = state.db();
+            let store = TaskStore::new(db);
+            let task = Task::new(RepoName::new("test"), "Spec test".into(), "desc".into());
+            store.insert(task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1/spec")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: Option<thrum_core::spec::Spec> = serde_json::from_slice(&body).unwrap();
+        assert!(spec.is_none());
+    }
+
+    #[tokio::test]
+    async fn spec_api_set_and_get_roundtrip() {
+        let (state, _dir) = test_state();
+        // Create a task
+        {
+            let db = state.db();
+            let store = TaskStore::new(db);
+            let task = Task::new(RepoName::new("test"), "Spec test".into(), "desc".into());
+            store.insert(task).unwrap();
+        }
+
+        // Set a spec via POST
+        let spec_body = serde_json::json!({
+            "spec": {
+                "title": "API spec test",
+                "context": "Testing API endpoint",
+                "requirements": [{
+                    "id": "REQ-API-001",
+                    "description": "Must work via API",
+                    "rationale": "API integration",
+                    "priority": "P1"
+                }],
+                "design": {
+                    "approach": "Direct API call",
+                    "affected_files": ["src/api.rs"]
+                },
+                "acceptance_criteria": ["API works (TEST)"],
+                "proof_obligations": [],
+                "test_plan": []
+            }
+        });
+
+        let app = api_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tasks/1/spec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&spec_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // GET the spec back
+        let app = api_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1/spec")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: Option<thrum_core::spec::Spec> = serde_json::from_slice(&body).unwrap();
+        assert!(spec.is_some());
+        let spec = spec.unwrap();
+        assert_eq!(spec.title, "API spec test");
+        assert_eq!(spec.requirements.len(), 1);
+        assert_eq!(spec.requirements[0].id, "REQ-API-001");
+
+        // Verify the task's requirement_id was set from spec
+        let db = state.db();
+        let store = TaskStore::new(db);
+        let task = store.get(&TaskId(1)).unwrap().unwrap();
+        assert_eq!(task.requirement_id, Some("REQ-API-001".into()));
+    }
+
+    #[tokio::test]
+    async fn dashboard_shows_spec_section_when_spec_exists() {
+        let (state, _dir) = test_state();
+        // Create a task with a spec
+        {
+            let db = state.db();
+            let store = TaskStore::new(db);
+            let mut task = Task::new(RepoName::new("test"), "Spec task".into(), "desc".into());
+            task.spec = Some(thrum_core::spec::Spec {
+                title: "Dashboard spec visibility".into(),
+                context: "Testing dashboard rendering".into(),
+                requirements: vec![thrum_core::spec::SpecRequirement {
+                    id: "REQ-DASH-001".into(),
+                    description: "Visible on dashboard".into(),
+                    rationale: String::new(),
+                    priority: thrum_core::spec::Priority::P1,
+                    safety_relevance: None,
+                }],
+                design: thrum_core::spec::DesignSpec {
+                    approach: "Render in HTML".into(),
+                    affected_files: vec!["src/dashboard.rs".into()],
+                    ..Default::default()
+                },
+                acceptance_criteria: vec!["Spec visible (BROWSER)".into()],
+                proof_obligations: Vec::new(),
+                test_plan: Vec::new(),
+            });
+            task.status = TaskStatus::AwaitingApproval {
+                summary: CheckpointSummary {
+                    diff_summary: "test diff".into(),
+                    reviewer_output: "LGTM".into(),
+                    gate1_report: GateReport {
+                        level: GateLevel::Quality,
+                        checks: vec![],
+                        passed: true,
+                        duration_secs: 0.0,
+                    },
+                    gate2_report: None,
+                },
+            };
+            store.insert(task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/tasks/1/review")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        // Spec should be visible on the dashboard review page
+        // The HTML uses the Unicode escape &#x1F4CB; for the clipboard emoji
+        assert!(
+            html.contains("Structured Spec"),
+            "review page should show 'Structured Spec' heading"
+        );
+        assert!(
+            html.contains("Dashboard spec visibility"),
+            "review page should show the spec title"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_shows_add_spec_form_when_no_spec() {
+        let (state, _dir) = test_state();
+        // Create a task without a spec
+        {
+            let db = state.db();
+            let store = TaskStore::new(db);
+            let mut task = Task::new(RepoName::new("test"), "No spec".into(), "desc".into());
+            task.status = TaskStatus::AwaitingApproval {
+                summary: CheckpointSummary {
+                    diff_summary: "diff".into(),
+                    reviewer_output: "ok".into(),
+                    gate1_report: GateReport {
+                        level: GateLevel::Quality,
+                        checks: vec![],
+                        passed: true,
+                        duration_secs: 0.0,
+                    },
+                    gate2_report: None,
+                },
+            };
+            store.insert(task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/tasks/1/review")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        // Should show the "Add Structured Spec" form
+        assert!(
+            html.contains("Add Structured Spec"),
+            "review page should show 'Add Structured Spec' prompt"
+        );
+        assert!(
+            html.contains("spec_toml"),
+            "review page should have spec_toml textarea"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_update_spec_action() {
+        let (state, _dir) = test_state();
+        // Create a task
+        {
+            let db = state.db();
+            let store = TaskStore::new(db);
+            let task = Task::new(RepoName::new("test"), "Update spec".into(), "desc".into());
+            store.insert(task).unwrap();
+        }
+
+        let spec_toml = "title = \"Updated spec\"\ncontext = \"Via dashboard\"\n\n[design]\napproach = \"Direct edit\"\n";
+
+        // Manually percent-encode the TOML for form submission
+        let encoded: String = spec_toml
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    format!("{}", b as char)
+                }
+                b' ' => "+".to_string(),
+                _ => format!("%{:02X}", b),
+            })
+            .collect();
+
+        let app = api_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/dashboard/tasks/1/spec")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("spec_toml={}", encoded)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Spec updated"));
+
+        // Verify spec was stored
+        let db = state.db();
+        let store = TaskStore::new(db);
+        let task = store.get(&TaskId(1)).unwrap().unwrap();
+        assert!(task.spec.is_some());
+        assert_eq!(task.spec.as_ref().unwrap().title, "Updated spec");
     }
 }

@@ -2970,5 +2970,266 @@ pub mod pipeline {
             assert_eq!(issues.len(), 1);
             assert_eq!(issues[0].severity, ComplianceSeverity::Warning);
         }
+
+        /// Planner task JSON with embedded spec deserializes correctly.
+        ///
+        /// This validates the actual JSON deserialization path used by the planner
+        /// when it produces a spec as part of its output.
+        #[test]
+        fn planner_task_json_with_spec_deserializes() {
+            use thrum_core::spec::Spec;
+            use thrum_core::task::{RepoName, Task};
+
+            // Simulate the JSON the planner agent would produce
+            let planner_json = r#"[{
+                "repo": "loom",
+                "title": "Add safety check",
+                "description": "Implement safety verification",
+                "acceptance_criteria": ["Safety check works (TEST)"],
+                "requirement_id": "REQ-SAFETY-001",
+                "spec": {
+                    "title": "Safety check implementation",
+                    "context": "Required for ASIL compliance",
+                    "requirements": [{
+                        "id": "REQ-SAFETY-001",
+                        "description": "Safety verification must pass",
+                        "rationale": "ISO 26262 compliance",
+                        "priority": "P0",
+                        "safety_relevance": "ASIL B"
+                    }],
+                    "design": {
+                        "approach": "Add runtime checks",
+                        "affected_files": ["src/safety.rs", "src/lib.rs"],
+                        "interfaces": ["fn verify_safety() -> Result<()>"],
+                        "constraints": ["Must not add > 1ms latency"]
+                    },
+                    "acceptance_criteria": [
+                        "Safety check passes (TEST)",
+                        "No performance regression (BENCH)"
+                    ],
+                    "proof_obligations": [{
+                        "property": "Safety invariant holds",
+                        "prover": "Z3",
+                        "proof_file": "proofs/safety.z3"
+                    }],
+                    "test_plan": ["Test edge cases with malformed input"]
+                }
+            }]"#;
+
+            // This is the exact deserialization path used in invoke_planner()
+            #[derive(serde::Deserialize)]
+            #[allow(dead_code)]
+            struct PlannerTask {
+                repo: String,
+                title: String,
+                #[serde(default)]
+                description: String,
+                #[serde(default)]
+                acceptance_criteria: Vec<String>,
+                #[serde(default)]
+                requirement_id: Option<String>,
+                #[serde(default)]
+                spec: Option<Spec>,
+            }
+
+            let tasks: Vec<PlannerTask> = serde_json::from_str(planner_json).unwrap();
+            assert_eq!(tasks.len(), 1);
+
+            let pt = &tasks[0];
+            assert_eq!(pt.repo, "loom");
+            assert!(pt.spec.is_some());
+
+            let spec = pt.spec.as_ref().unwrap();
+            assert_eq!(spec.title, "Safety check implementation");
+            assert_eq!(spec.requirements.len(), 1);
+            assert_eq!(spec.requirements[0].id, "REQ-SAFETY-001");
+            assert_eq!(spec.requirements[0].safety_relevance, Some("ASIL B".into()));
+            assert_eq!(spec.design.affected_files.len(), 2);
+            assert_eq!(spec.proof_obligations.len(), 1);
+            assert_eq!(spec.proof_obligations[0].prover, "Z3");
+
+            // Simulate what invoke_planner does: create task and store spec
+            let mut task = Task::new(
+                RepoName::new(&pt.repo),
+                pt.title.clone(),
+                pt.description.clone(),
+            );
+            task.requirement_id = pt.requirement_id.clone();
+
+            if let Some(ref spec) = pt.spec {
+                task.acceptance_criteria = spec.tagged_acceptance_criteria();
+                if task.requirement_id.is_none() {
+                    task.requirement_id = spec.requirements.first().map(|r| r.id.clone());
+                }
+                task.spec = Some(spec.clone());
+            }
+
+            assert!(task.spec.is_some());
+            assert_eq!(task.requirement_id, Some("REQ-SAFETY-001".into()));
+            assert!(!task.acceptance_criteria.is_empty());
+        }
+
+        /// Spec requirement IDs feed into separate trace records per requirement.
+        #[test]
+        fn spec_requirements_emit_separate_trace_records() {
+            use thrum_core::spec::{Priority, Spec, SpecRequirement};
+            use thrum_core::traceability::{TraceArtifact, TraceRecord, TraceabilityMatrix};
+
+            let spec = Spec {
+                requirements: vec![
+                    SpecRequirement {
+                        id: "REQ-A".into(),
+                        description: "Requirement A".into(),
+                        rationale: "Reason A".into(),
+                        priority: Priority::P0,
+                        safety_relevance: None,
+                    },
+                    SpecRequirement {
+                        id: "REQ-B".into(),
+                        description: "Requirement B".into(),
+                        rationale: "Reason B".into(),
+                        priority: Priority::P1,
+                        safety_relevance: Some("ASIL D".into()),
+                    },
+                ],
+                ..Default::default()
+            };
+
+            // Simulate what run_task_pipeline does: emit trace records per requirement
+            let mut records = Vec::new();
+            for req in &spec.requirements {
+                records.push(TraceRecord {
+                    id: records.len() as i64 + 1,
+                    task_id: 42,
+                    requirement_id: req.id.clone(),
+                    artifact: TraceArtifact::Requirement {
+                        title: req.description.clone(),
+                        description: req.rationale.clone(),
+                    },
+                    created_at: chrono::Utc::now(),
+                });
+            }
+
+            // Verify that the traceability matrix has entries for each requirement
+            let matrix = TraceabilityMatrix::from_records(&records);
+            assert_eq!(matrix.entries.len(), 2);
+
+            let req_a = matrix
+                .entries
+                .iter()
+                .find(|e| e.requirement_id == "REQ-A")
+                .unwrap();
+            assert!(req_a.design.is_none()); // no design yet
+
+            let req_b = matrix
+                .entries
+                .iter()
+                .find(|e| e.requirement_id == "REQ-B")
+                .unwrap();
+            assert!(req_b.design.is_none());
+
+            // CSV export should list both requirement IDs
+            let csv = matrix.to_csv();
+            assert!(csv.contains("REQ-A"));
+            assert!(csv.contains("REQ-B"));
+        }
+
+        /// Spec proof obligations are checked via run_spec_proof_checks.
+        #[test]
+        fn run_spec_proof_checks_with_obligations() {
+            use thrum_core::gate::run_spec_proof_checks;
+            use thrum_core::repo::RepoConfig;
+            use thrum_core::spec::{ProofObligation, Spec};
+            use thrum_core::task::RepoName;
+
+            let tmp = std::env::temp_dir().join("thrum-proof-test");
+            let _ = std::fs::create_dir_all(&tmp);
+
+            // Create a proof file to satisfy one obligation
+            let proof_path = tmp.join("existing.z3");
+            std::fs::write(&proof_path, "(check-sat)").unwrap();
+
+            let spec = Spec {
+                proof_obligations: vec![
+                    ProofObligation {
+                        property: "Existing proof".into(),
+                        prover: "Z3".into(),
+                        proof_file: Some("existing.z3".into()),
+                    },
+                    ProofObligation {
+                        property: "Missing proof".into(),
+                        prover: "Rocq".into(),
+                        proof_file: Some("missing.v".into()),
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let repo = RepoConfig {
+                name: RepoName::new("test"),
+                path: tmp.clone(),
+                build_cmd: "true".into(),
+                test_cmd: "true".into(),
+                fmt_cmd: "true".into(),
+                lint_cmd: "true".into(),
+                verify_cmd: None, // no verify_cmd, so falls back to file existence check
+                proofs_cmd: None,
+                claude_md: None,
+                safety_target: None,
+                ci: None,
+            };
+
+            let checks = run_spec_proof_checks(&spec, &repo).unwrap();
+
+            // Should produce checks for both obligations
+            assert_eq!(checks.len(), 2);
+
+            // Existing proof file should pass
+            let z3_check = checks.iter().find(|c| c.name.contains("z3")).unwrap();
+            assert!(z3_check.passed, "Z3 proof file exists and should pass");
+
+            // Missing proof file should fail
+            let rocq_check = checks.iter().find(|c| c.name.contains("rocq")).unwrap();
+            assert!(
+                !rocq_check.passed,
+                "Rocq proof file missing and should fail"
+            );
+
+            // Cleanup
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Spec acceptance_criteria become tagged criteria on the task.
+        #[test]
+        fn spec_acceptance_criteria_become_tagged() {
+            use thrum_core::spec::Spec;
+            use thrum_core::task::{RepoName, Task};
+            use thrum_core::verification;
+
+            let spec = Spec {
+                title: "Tagged criteria test".into(),
+                acceptance_criteria: vec![
+                    "Tests pass (TEST)".into(),
+                    "Dashboard shows results (BROWSER)".into(),
+                    "Lint clean (LINT)".into(),
+                ],
+                ..Default::default()
+            };
+
+            let mut task = Task::new(RepoName::new("test"), "Test".into(), "desc".into());
+            task.acceptance_criteria = spec.tagged_acceptance_criteria();
+            let audit = verification::audit_criteria(&task.acceptance_criteria);
+            task.tagged_criteria = audit.tagged_criteria;
+
+            assert_eq!(task.tagged_criteria.len(), 3);
+            // Each criterion should have a tag
+            for tc in &task.tagged_criteria {
+                assert!(
+                    !tc.tag.as_tag_str().is_empty(),
+                    "criterion '{}' should have a tag",
+                    tc.description
+                );
+            }
+        }
     }
 }

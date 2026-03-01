@@ -474,6 +474,50 @@ fn render_description_section(buf: &mut String, task: &thrum_core::task::Task) {
         buf.push_str("</ul>");
     }
 
+    // ── Spec section (view + inline edit) ──
+    if let Some(ref spec) = task.spec {
+        let _ = write!(
+            buf,
+            "<details style=\"margin:8px 0;\"><summary style=\"cursor:pointer;font-weight:600;\">\
+             &#x1F4CB; Structured Spec: {}</summary>\
+             <div style=\"margin:8px 0;font-size:12px;white-space:pre-wrap;background:var(--bg-secondary);\
+             padding:8px;border-radius:4px;max-height:300px;overflow-y:auto;\">{}</div>",
+            escape_html(&spec.title),
+            escape_html(&spec.to_markdown()),
+        );
+        let toml_content = spec.to_toml().unwrap_or_default();
+        let _ = write!(
+            buf,
+            "<form hx-post=\"/dashboard/tasks/{}/spec\" hx-target=\"closest .review-section\" \
+             hx-swap=\"outerHTML\" style=\"margin-top:8px;\">\
+             <textarea name=\"spec_toml\" rows=\"10\" \
+             style=\"width:100%;font-family:monospace;font-size:11px;background:var(--bg-secondary);\
+             color:var(--text-primary);border:1px solid var(--border-color);border-radius:4px;padding:4px;\">\
+             {}</textarea>\
+             <button type=\"submit\" style=\"margin-top:4px;\" class=\"btn btn-sm\">Update Spec</button>\
+             </form>",
+            task.id.0,
+            escape_html(&toml_content),
+        );
+        buf.push_str("</details>");
+    } else {
+        let _ = write!(
+            buf,
+            "<details style=\"margin:8px 0;\"><summary style=\"cursor:pointer;font-size:12px;\
+             color:var(--text-muted);\">&#x1F4CB; Add Structured Spec</summary>\
+             <form hx-post=\"/dashboard/tasks/{}/spec\" hx-target=\"closest .review-section\" \
+             hx-swap=\"outerHTML\" style=\"margin-top:8px;\">\
+             <textarea name=\"spec_toml\" rows=\"8\" placeholder='title = \"...\"\ncontext = \"...\"\n\n\
+             [[requirements]]\nid = \"REQ-001\"\ndescription = \"...\"\n\n[design]\napproach = \"...\"' \
+             style=\"width:100%;font-family:monospace;font-size:11px;background:var(--bg-secondary);\
+             color:var(--text-primary);border:1px solid var(--border-color);border-radius:4px;padding:4px;\">\
+             </textarea>\
+             <button type=\"submit\" style=\"margin-top:4px;\" class=\"btn btn-sm\">Set Spec</button>\
+             </form></details>",
+            task.id.0,
+        );
+    }
+
     buf.push_str("</div></div></div>");
 }
 
