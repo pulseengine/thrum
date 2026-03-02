@@ -451,6 +451,7 @@ mod tests {
             prompt_template: "agents/test.md".into(),
             budget_usd: Some(1.0),
             timeout_secs: Some(60),
+            timeout_recovery: thrum_core::role::TimeoutRecoveryStrategy::default(),
         }
     }
 

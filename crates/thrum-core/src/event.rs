@@ -161,6 +161,18 @@ pub enum EventKind {
         repeated_count: u32,
     },
 
+    /// A timeout was detected and recovered from (rather than treated as failure).
+    TimeoutRecovered {
+        task_id: TaskId,
+        repo: RepoName,
+        /// Which role timed out (e.g. "implementer", "reviewer").
+        role: String,
+        /// The recovery action taken (e.g. "review-skipped-timeout", "retry-with-session").
+        recovery_action: String,
+        /// Whether the worktree had partial changes at time of timeout.
+        had_partial_changes: bool,
+    },
+
     // -- CI status events --
     /// CI polling started for a PR.
     CIPollingStarted {
@@ -499,6 +511,24 @@ impl std::fmt::Display for PipelineEvent {
                 f,
                 "[{ts}] {task_id}: convergence detected (strategy={strategy}, repeats={repeated_count})"
             ),
+
+            EventKind::TimeoutRecovered {
+                task_id,
+                repo,
+                role,
+                recovery_action,
+                had_partial_changes,
+            } => {
+                let partial = if *had_partial_changes {
+                    ", partial changes preserved"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "[{ts}] {task_id} ({repo}): timeout recovered ({role}: {recovery_action}{partial})"
+                )
+            }
 
             EventKind::CIPollingStarted {
                 task_id,
@@ -1052,6 +1082,48 @@ mod tests {
         assert!(s.contains("FAILED"));
         assert!(s.contains("network timeout"));
         assert!(s.contains("startup"));
+    }
+
+    #[test]
+    fn timeout_recovered_display() {
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(7),
+            repo: RepoName::new("loom"),
+            role: "reviewer".into(),
+            recovery_action: "review-skipped-timeout".into(),
+            had_partial_changes: false,
+        });
+        let s = event.to_string();
+        assert!(s.contains("TASK-0007"));
+        assert!(s.contains("timeout recovered"));
+        assert!(s.contains("reviewer: review-skipped-timeout"));
+    }
+
+    #[test]
+    fn timeout_recovered_with_partial_changes() {
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(8),
+            repo: RepoName::new("synth"),
+            role: "implementer".into(),
+            recovery_action: "retry-with-session".into(),
+            had_partial_changes: true,
+        });
+        let s = event.to_string();
+        assert!(s.contains("partial changes preserved"));
+    }
+
+    #[test]
+    fn timeout_recovered_serialize_roundtrip() {
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(7),
+            repo: RepoName::new("loom"),
+            role: "reviewer".into(),
+            recovery_action: "review-skipped-timeout".into(),
+            had_partial_changes: false,
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        let parsed: PipelineEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed.kind, EventKind::TimeoutRecovered { .. }));
     }
 
     #[test]

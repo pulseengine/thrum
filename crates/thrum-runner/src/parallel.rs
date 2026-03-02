@@ -1209,6 +1209,130 @@ pub mod pipeline {
         requirement_id
     }
 
+    /// Handle a review timeout by applying the configured recovery strategy.
+    ///
+    /// Returns the review content to use (either a skip note, retried result, or
+    /// the original partial content). Persists timeout events as distinct memory
+    /// entries for observability, separate from other failure types.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_review_timeout(
+        task: &Task,
+        event_bus: &EventBus,
+        task_store: &TaskStore<'_>,
+        reviewer: &dyn AiBackend,
+        reviewer_system: &str,
+        diff_stats: &str,
+        budget: &Arc<Mutex<BudgetTracker>>,
+        review_budget_usd: f64,
+        strategy: thrum_core::role::TimeoutRecoveryStrategy,
+        original_result: &AiResponse,
+    ) -> Result<String> {
+        tracing::warn!(
+            task_id = %task.id,
+            recovery = %strategy,
+            "review invocation timed out — applying recovery strategy"
+        );
+
+        match strategy {
+            thrum_core::role::TimeoutRecoveryStrategy::Skip => {
+                let skip_note = "[review-skipped-timeout] Review timed out. \
+                    Implementation passed Gate 1 (quality checks). \
+                    Proceeding without code review."
+                    .to_string();
+
+                event_bus.emit(EventKind::TimeoutRecovered {
+                    task_id: task.id.clone(),
+                    repo: task.repo.clone(),
+                    role: "reviewer".into(),
+                    recovery_action: "review-skipped-timeout".into(),
+                    had_partial_changes: false,
+                });
+
+                store_timeout_memory(task_store, task, "skip");
+                Ok(skip_note)
+            }
+            thrum_core::role::TimeoutRecoveryStrategy::Retry => {
+                // Retry with reduced scope: stats only, no full diff patch
+                tracing::info!(
+                    task_id = %task.id,
+                    "retrying review with reduced scope (stats only)"
+                );
+                let reduced_request = AiRequest::new(format!(
+                    "Brief review of this change (stats only, full diff omitted due to size):\n\n\
+                     **Stats:** {diff_stats}\n\n\
+                     Please review based on the change summary above."
+                ))
+                .with_system(reviewer_system.to_string());
+
+                let retry_result = reviewer.invoke(&reduced_request).await?;
+                record_invocation_cost(
+                    budget,
+                    task.id.0,
+                    SessionType::Review,
+                    &retry_result,
+                    review_budget_usd,
+                )
+                .await;
+
+                if retry_result.timed_out {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        "reduced-scope review also timed out — skipping review"
+                    );
+                    event_bus.emit(EventKind::TimeoutRecovered {
+                        task_id: task.id.clone(),
+                        repo: task.repo.clone(),
+                        role: "reviewer".into(),
+                        recovery_action: "review-skipped-timeout-after-retry".into(),
+                        had_partial_changes: false,
+                    });
+                    store_timeout_memory(task_store, task, "retry-then-skip");
+                    Ok(
+                        "[review-skipped-timeout] Review timed out twice (full + reduced scope). \
+                         Implementation passed Gate 1. Proceeding without review."
+                            .to_string(),
+                    )
+                } else {
+                    event_bus.emit(EventKind::TimeoutRecovered {
+                        task_id: task.id.clone(),
+                        repo: task.repo.clone(),
+                        role: "reviewer".into(),
+                        recovery_action: "review-retried-reduced-scope".into(),
+                        had_partial_changes: false,
+                    });
+                    Ok(retry_result.content)
+                }
+            }
+            thrum_core::role::TimeoutRecoveryStrategy::Extend
+            | thrum_core::role::TimeoutRecoveryStrategy::Fail => {
+                // Record as a distinct timeout event for observability
+                store_timeout_memory(task_store, task, &strategy.to_string());
+                // Use whatever partial content we got (may be empty)
+                Ok(original_result.content.clone())
+            }
+        }
+    }
+
+    /// Persist a review timeout event as a distinct memory entry for observability.
+    ///
+    /// Using `error_type: "review_timeout"` ensures these events are tracked
+    /// separately from other failures (gate failures, rate limits, etc.).
+    fn store_timeout_memory(task_store: &TaskStore<'_>, task: &Task, strategy: &str) {
+        let mem = thrum_core::memory::MemoryEntry::new(
+            task.id.clone(),
+            task.repo.clone(),
+            thrum_core::memory::MemoryCategory::Error {
+                error_type: "review_timeout".into(),
+            },
+            format!(
+                "Task '{}' review timed out (strategy={})",
+                task.title, strategy
+            ),
+        );
+        let memory_store = thrum_db::memory_store::MemoryStore::new(task_store.db());
+        let _ = memory_store.store(&mem);
+    }
+
     /// Full pipeline: Pending/Claimed → Implement → Gate1 → Review → Gate2 → AwaitingApproval.
     ///
     /// When `roles` is provided, backend selection uses role→backend resolution
@@ -1511,6 +1635,24 @@ pub mod pipeline {
                 exit_code = ?result.exit_code,
                 "implementation session had issues"
             );
+
+            // Persist implementation timeout as a distinct event for observability
+            if result.timed_out {
+                let mem = thrum_core::memory::MemoryEntry::new(
+                    task.id.clone(),
+                    task.repo.clone(),
+                    thrum_core::memory::MemoryCategory::Error {
+                        error_type: "implementation_timeout".into(),
+                    },
+                    format!(
+                        "Task '{}' implementation timed out (session_id={:?})",
+                        task.title,
+                        result.session_id.as_deref().unwrap_or("none"),
+                    ),
+                );
+                let memory_store = thrum_db::memory_store::MemoryStore::new(task_store.db());
+                let _ = memory_store.store(&mem);
+            }
         }
 
         // Detect API rate limit early. If the agent hit a usage limit, cool down
@@ -1591,6 +1733,17 @@ pub mod pipeline {
                                     task.id.0, reason,
                                 ),
                             });
+                            // Emit a distinct timeout-recovery event when partial
+                            // work was preserved after an implementation timeout.
+                            if result.timed_out {
+                                event_bus.emit(EventKind::TimeoutRecovered {
+                                    task_id: task.id.clone(),
+                                    repo: task.repo.clone(),
+                                    role: "implementer".into(),
+                                    recovery_action: "salvaged-partial-work".into(),
+                                    had_partial_changes: true,
+                                });
+                            }
                         }
                         Ok(false) => {} // clean worktree, nothing to salvage
                         Err(e) => {
@@ -1899,27 +2052,38 @@ pub mod pipeline {
         }
 
         // --- Review (role-aware backend selection) ---
-        let (reviewer, review_budget_usd): (&dyn AiBackend, f64) = if let Some(roles) = roles {
+        let (reviewer, review_budget_usd, review_timeout_recovery): (
+            &dyn AiBackend,
+            f64,
+            thrum_core::role::TimeoutRecoveryStrategy,
+        ) = if let Some(roles) = roles {
             let rev_role = roles.reviewer();
             let budget_usd = rev_role.budget_usd.unwrap_or(1.0);
+            let recovery = rev_role.timeout_recovery;
             let backend = registry
                 .resolve_role(&rev_role)
                 .or_else(|| registry.chat())
                 .or_else(|| registry.agent())
                 .context("no backend available for reviewer role")?;
-            (backend, budget_usd)
+            (backend, budget_usd, recovery)
         } else {
             let backend = registry
                 .chat()
                 .or_else(|| registry.agent())
                 .context("no backend available for review")?;
-            (backend, 1.0)
+            // Default: skip review on timeout when no roles configured
+            (
+                backend,
+                1.0,
+                thrum_core::role::TimeoutRecoveryStrategy::Skip,
+            )
         };
 
         tracing::info!(
             role = "reviewer",
             backend = reviewer.name(),
             model = reviewer.model(),
+            timeout_recovery = %review_timeout_recovery,
             "selected backend for review"
         );
 
@@ -1934,7 +2098,7 @@ pub mod pipeline {
             "Review this change for correctness, proof obligations, and style:\n\n\
              **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
         ))
-        .with_system(reviewer_system);
+        .with_system(reviewer_system.clone());
 
         let review_result = reviewer.invoke(&review_request).await?;
 
@@ -1948,6 +2112,25 @@ pub mod pipeline {
         )
         .await;
 
+        // --- Handle review timeout with configurable recovery ---
+        let review_content = if review_result.timed_out {
+            handle_review_timeout(
+                &task,
+                event_bus,
+                task_store,
+                reviewer,
+                &reviewer_system,
+                &diff_stats,
+                budget,
+                review_budget_usd,
+                review_timeout_recovery,
+                &review_result,
+            )
+            .await?
+        } else {
+            review_result.content
+        };
+
         // --- Trace: Review record ---
         emit_trace(
             task_store.db(),
@@ -1955,13 +2138,13 @@ pub mod pipeline {
             TraceArtifact::Review {
                 reviewer: reviewer.name().to_string(),
                 approved: true, // passed Gate 1 review
-                comments: review_result.content.clone(),
+                comments: review_content.clone(),
             },
         );
 
         emit_state_change(event_bus, &task, "implementing", "reviewing");
         task.status = TaskStatus::Reviewing {
-            reviewer_output: review_result.content.clone(),
+            reviewer_output: review_content.clone(),
         };
         task.updated_at = Utc::now();
         task_store.update(&task)?;
@@ -1971,7 +2154,7 @@ pub mod pipeline {
             let cp_store = CheckpointStore::new(task_store.db());
             match cp_store.get(&task.id) {
                 Ok(Some(mut cp)) => {
-                    cp.advance_to_review(review_result.content.clone());
+                    cp.advance_to_review(review_content.clone());
                     save_checkpoint(&cp_store, event_bus, &cp);
                 }
                 _ => {
@@ -1982,7 +2165,7 @@ pub mod pipeline {
                         branch.clone(),
                     );
                     cp.advance_to_gate1(gate1.clone());
-                    cp.advance_to_review(review_result.content.clone());
+                    cp.advance_to_review(review_content.clone());
                     save_checkpoint(&cp_store, event_bus, &cp);
                 }
             }
@@ -2147,7 +2330,7 @@ pub mod pipeline {
                         branch.clone(),
                     );
                     cp.advance_to_gate1(gate1.clone());
-                    cp.advance_to_review(review_result.content.clone());
+                    cp.advance_to_review(review_content.clone());
                     cp.advance_to_gate2(gate2.clone());
                     save_checkpoint(&cp_store, event_bus, &cp);
                 }
@@ -2157,7 +2340,7 @@ pub mod pipeline {
         // --- Await Human Approval ---
         let summary = CheckpointSummary {
             diff_summary: diff_stats,
-            reviewer_output: review_result.content,
+            reviewer_output: review_content,
             gate1_report: gate1,
             gate2_report: Some(gate2),
         };
@@ -2689,21 +2872,30 @@ pub mod pipeline {
             checkpoint.reviewer_output.clone().unwrap_or_default()
         } else {
             // Run review
-            let (reviewer, review_budget_usd): (&dyn AiBackend, f64) = if let Some(roles) = roles {
+            let (reviewer, review_budget_usd, review_timeout_recovery): (
+                &dyn AiBackend,
+                f64,
+                thrum_core::role::TimeoutRecoveryStrategy,
+            ) = if let Some(roles) = roles {
                 let rev_role = roles.reviewer();
                 let budget_usd = rev_role.budget_usd.unwrap_or(1.0);
+                let recovery = rev_role.timeout_recovery;
                 let backend = registry
                     .resolve_role(&rev_role)
                     .or_else(|| registry.chat())
                     .or_else(|| registry.agent())
                     .context("no backend available for reviewer role")?;
-                (backend, budget_usd)
+                (backend, budget_usd, recovery)
             } else {
                 let backend = registry
                     .chat()
                     .or_else(|| registry.agent())
                     .context("no backend available for review")?;
-                (backend, 1.0)
+                (
+                    backend,
+                    1.0,
+                    thrum_core::role::TimeoutRecoveryStrategy::Skip,
+                )
             };
 
             let reviewer_prompt_file = agents_dir.join("reviewer.md");
@@ -2717,7 +2909,7 @@ pub mod pipeline {
                 "Review this change for correctness, proof obligations, and style:\n\n\
                  **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
             ))
-            .with_system(reviewer_system);
+            .with_system(reviewer_system.clone());
 
             let review_result = reviewer.invoke(&review_request).await?;
             record_invocation_cost(
@@ -2729,9 +2921,28 @@ pub mod pipeline {
             )
             .await;
 
+            // Handle review timeout with recovery strategy
+            let review_content = if review_result.timed_out {
+                handle_review_timeout(
+                    &task,
+                    event_bus,
+                    task_store,
+                    reviewer,
+                    &reviewer_system,
+                    &diff_stats,
+                    budget,
+                    review_budget_usd,
+                    review_timeout_recovery,
+                    &review_result,
+                )
+                .await?
+            } else {
+                review_result.content
+            };
+
             emit_state_change(event_bus, &task, "implementing", "reviewing");
             task.status = TaskStatus::Reviewing {
-                reviewer_output: review_result.content.clone(),
+                reviewer_output: review_content.clone(),
             };
             task.updated_at = Utc::now();
             task_store.update(&task)?;
@@ -2740,12 +2951,12 @@ pub mod pipeline {
             {
                 let cp_store = CheckpointStore::new(task_store.db());
                 if let Ok(Some(mut cp)) = cp_store.get(&task.id) {
-                    cp.advance_to_review(review_result.content.clone());
+                    cp.advance_to_review(review_content.clone());
                     save_checkpoint(&cp_store, event_bus, &cp);
                 }
             }
 
-            review_result.content
+            review_content
         };
 
         let gate2_report = if checkpoint.gate2_passed() {

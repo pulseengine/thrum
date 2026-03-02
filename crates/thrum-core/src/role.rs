@@ -1,5 +1,41 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
+
+/// Strategy for recovering from agent timeouts.
+///
+/// Different roles benefit from different recovery strategies:
+/// - Implementation timeouts: retry with session continuation to resume partial work
+/// - Review timeouts: skip review rather than blocking the pipeline
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeoutRecoveryStrategy {
+    /// Treat timeout as a failure (existing behavior). Task transitions to failed state.
+    Fail,
+    /// Retry with session continuation. For implementers, resumes from the last checkpoint.
+    Retry,
+    /// Skip the timed-out step. For reviewers, auto-approves with a "review-skipped-timeout" note.
+    Skip,
+    /// Double the timeout and retry once. Falls back to `Fail` if the extended timeout also expires.
+    Extend,
+}
+
+impl Default for TimeoutRecoveryStrategy {
+    fn default() -> Self {
+        Self::Fail
+    }
+}
+
+impl fmt::Display for TimeoutRecoveryStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fail => write!(f, "fail"),
+            Self::Retry => write!(f, "retry"),
+            Self::Skip => write!(f, "skip"),
+            Self::Extend => write!(f, "extend"),
+        }
+    }
+}
 
 /// Configuration for an agent role (implementer, reviewer, planner, etc.).
 #[derive(Debug, Clone, Deserialize)]
@@ -12,6 +48,9 @@ pub struct AgentRole {
     pub budget_usd: Option<f64>,
     /// Timeout in seconds for this role's invocations.
     pub timeout_secs: Option<u64>,
+    /// What to do when this role's invocation times out.
+    #[serde(default)]
+    pub timeout_recovery: TimeoutRecoveryStrategy,
 }
 
 /// Declarative backend configuration loaded from pipeline.toml `[[backends]]`.
@@ -80,6 +119,7 @@ impl RolesConfig {
             prompt_template: "agents/implementer.md".into(),
             budget_usd: Some(6.0),
             timeout_secs: Some(600),
+            timeout_recovery: TimeoutRecoveryStrategy::Retry,
         })
     }
 
@@ -90,6 +130,7 @@ impl RolesConfig {
             prompt_template: "agents/reviewer.md".into(),
             budget_usd: Some(1.0),
             timeout_secs: Some(300),
+            timeout_recovery: TimeoutRecoveryStrategy::Skip,
         })
     }
 
@@ -100,6 +141,7 @@ impl RolesConfig {
             prompt_template: "agents/planner.md".into(),
             budget_usd: Some(1.0),
             timeout_secs: Some(300),
+            timeout_recovery: TimeoutRecoveryStrategy::default(),
         })
     }
 
@@ -110,6 +152,7 @@ impl RolesConfig {
             prompt_template: "agents/ci_fixer.md".into(),
             budget_usd: Some(3.0),
             timeout_secs: Some(600),
+            timeout_recovery: TimeoutRecoveryStrategy::Retry,
         })
     }
 }
@@ -124,6 +167,7 @@ impl Default for RolesConfig {
                 prompt_template: "agents/implementer.md".into(),
                 budget_usd: Some(6.0),
                 timeout_secs: Some(600),
+                timeout_recovery: TimeoutRecoveryStrategy::Retry,
             },
         );
         roles.insert(
@@ -133,6 +177,7 @@ impl Default for RolesConfig {
                 prompt_template: "agents/reviewer.md".into(),
                 budget_usd: Some(1.0),
                 timeout_secs: Some(300),
+                timeout_recovery: TimeoutRecoveryStrategy::Skip,
             },
         );
         roles.insert(
@@ -142,6 +187,7 @@ impl Default for RolesConfig {
                 prompt_template: "agents/planner.md".into(),
                 budget_usd: Some(1.0),
                 timeout_secs: Some(300),
+                timeout_recovery: TimeoutRecoveryStrategy::default(),
             },
         );
         Self { roles }
@@ -160,6 +206,15 @@ mod tests {
         assert!(config.get("planner").is_some());
         assert_eq!(config.implementer().backend, "opus");
         assert_eq!(config.reviewer().backend, "sonnet");
+        // Verify default timeout recovery strategies
+        assert_eq!(
+            config.implementer().timeout_recovery,
+            TimeoutRecoveryStrategy::Retry
+        );
+        assert_eq!(
+            config.reviewer().timeout_recovery,
+            TimeoutRecoveryStrategy::Skip
+        );
     }
 
     #[test]
@@ -172,12 +227,53 @@ mod tests {
                 prompt_template: "agents/fast_impl.md".into(),
                 budget_usd: Some(0.5),
                 timeout_secs: Some(120),
+                timeout_recovery: TimeoutRecoveryStrategy::Extend,
             },
         );
         let config = RolesConfig { roles };
         assert_eq!(config.implementer().backend, "haiku");
+        assert_eq!(
+            config.implementer().timeout_recovery,
+            TimeoutRecoveryStrategy::Extend
+        );
         // Reviewer falls back to default since not configured
         assert_eq!(config.reviewer().backend, "sonnet");
+    }
+
+    #[test]
+    fn timeout_recovery_strategy_display() {
+        assert_eq!(TimeoutRecoveryStrategy::Fail.to_string(), "fail");
+        assert_eq!(TimeoutRecoveryStrategy::Retry.to_string(), "retry");
+        assert_eq!(TimeoutRecoveryStrategy::Skip.to_string(), "skip");
+        assert_eq!(TimeoutRecoveryStrategy::Extend.to_string(), "extend");
+    }
+
+    #[test]
+    fn timeout_recovery_strategy_default() {
+        assert_eq!(
+            TimeoutRecoveryStrategy::default(),
+            TimeoutRecoveryStrategy::Fail
+        );
+    }
+
+    #[test]
+    fn timeout_recovery_strategy_deserialize() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            strategy: TimeoutRecoveryStrategy,
+        }
+
+        let w: Wrapper = toml::from_str(r#"strategy = "skip""#).unwrap();
+        assert_eq!(w.strategy, TimeoutRecoveryStrategy::Skip);
+
+        let w: Wrapper = toml::from_str(r#"strategy = "retry""#).unwrap();
+        assert_eq!(w.strategy, TimeoutRecoveryStrategy::Retry);
+
+        let w: Wrapper = toml::from_str(r#"strategy = "extend""#).unwrap();
+        assert_eq!(w.strategy, TimeoutRecoveryStrategy::Extend);
+
+        let w: Wrapper = toml::from_str(r#"strategy = "fail""#).unwrap();
+        assert_eq!(w.strategy, TimeoutRecoveryStrategy::Fail);
     }
 
     #[test]

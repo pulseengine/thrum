@@ -476,6 +476,22 @@ impl WatchApp {
                     path.display()
                 ));
             }
+            EventKind::TimeoutRecovered {
+                task_id,
+                role,
+                recovery_action,
+                had_partial_changes,
+                ..
+            } => {
+                let partial = if *had_partial_changes {
+                    " (partial changes preserved)"
+                } else {
+                    ""
+                };
+                self.engine_log.push(format!(
+                    "[TIMEOUT] {task_id}: {role} recovered via {recovery_action}{partial}"
+                ));
+            }
         }
     }
 

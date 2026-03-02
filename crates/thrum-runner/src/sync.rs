@@ -20,7 +20,6 @@ use thrum_db::task_store::TaskStore;
 
 use crate::event_bus::EventBus;
 
-
 /// Tracks accumulated merges for batched sync strategy.
 #[derive(Debug)]
 pub struct SyncState {
