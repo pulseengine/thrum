@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use thrum_core::repo::ReposConfig;
-use thrum_core::task::{RepoName, Task, TaskId, TaskStatus};
+use thrum_core::task::{GateReport, RepoName, Task, TaskId, TaskStatus};
 use thrum_core::telemetry::{TraceFilter, TraceReader};
 use thrum_db::task_store::TaskStore;
 use thrum_runner::event_bus::EventBus;
@@ -314,6 +314,16 @@ struct TaskResponse {
     /// Batch barrier for grouping tasks into ordered waves.
     #[serde(skip_serializing_if = "Option::is_none")]
     batch_barrier: Option<BatchBarrierInfo>,
+    /// Full gate report when the task is in a gate-failed state.
+    /// Includes check names, stdout, stderr, and exit codes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_report: Option<GateReport>,
+    /// Names of the failing checks (convenience for tooltips and summaries).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failing_checks: Vec<String>,
+    /// Historical gate reports from previous retry cycles, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gate_history: Vec<GateReport>,
     created_at: String,
     updated_at: String,
 }
@@ -352,6 +362,14 @@ impl From<Task> for TaskResponse {
             name: b.name.clone(),
             order: b.order,
         });
+        let gate_report = t.status.gate_report().cloned();
+        let failing_checks = t
+            .status
+            .failing_check_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let gate_history = t.gate_history.clone();
         Self {
             id: t.id.0,
             repo: t.repo.to_string(),
@@ -365,6 +383,9 @@ impl From<Task> for TaskResponse {
             verification_report,
             depends_on,
             batch_barrier,
+            gate_report,
+            failing_checks,
+            gate_history,
             created_at: t.created_at.to_rfc3339(),
             updated_at: t.updated_at.to_rfc3339(),
         }
@@ -2386,5 +2407,287 @@ mod tests {
         let task = store.get(&TaskId(1)).unwrap().unwrap();
         assert!(task.spec.is_some());
         assert_eq!(task.spec.as_ref().unwrap().title, "Updated spec");
+    }
+
+    // ─── Gate failure report tests ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn api_task_response_includes_gate_report_for_failed_task() {
+        let (state, _dir) = test_state();
+
+        // Insert a task and set it to Gate1Failed with a report
+        {
+            let store = TaskStore::new(state.db());
+            let mut task = Task::new(
+                RepoName::new("loom"),
+                "Gate fail test".into(),
+                "desc".into(),
+            );
+            task = store.insert(task).unwrap();
+            task.status = TaskStatus::Gate1Failed {
+                report: thrum_core::task::GateReport {
+                    level: thrum_core::task::GateLevel::Quality,
+                    checks: vec![
+                        thrum_core::task::CheckResult {
+                            name: "cargo_fmt".into(),
+                            passed: true,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            exit_code: 0,
+                        },
+                        thrum_core::task::CheckResult {
+                            name: "cargo_clippy".into(),
+                            passed: false,
+                            stdout: String::new(),
+                            stderr: "error: unused variable `x`".into(),
+                            exit_code: 1,
+                        },
+                    ],
+                    passed: false,
+                    duration_secs: 3.5,
+                },
+            };
+            store.update(&task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // gate_report should be present
+        assert!(json["gate_report"].is_object(), "gate_report should exist");
+        assert_eq!(json["gate_report"]["passed"], false);
+        assert_eq!(json["gate_report"]["level"], "Quality");
+        assert_eq!(json["gate_report"]["checks"].as_array().unwrap().len(), 2);
+
+        // failing_checks convenience field
+        let failing = json["failing_checks"].as_array().unwrap();
+        assert_eq!(failing.len(), 1);
+        assert_eq!(failing[0], "cargo_clippy");
+
+        // status should still be a string
+        assert_eq!(json["status"], "gate1-failed");
+    }
+
+    #[tokio::test]
+    async fn api_task_response_omits_gate_report_for_pending_task() {
+        let (state, _dir) = test_state();
+
+        {
+            let store = TaskStore::new(state.db());
+            let task = Task::new(RepoName::new("loom"), "Pending task".into(), "desc".into());
+            store.insert(task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // gate_report should be absent (skip_serializing_if)
+        assert!(json.get("gate_report").is_none());
+        // failing_checks should be absent (empty vec)
+        assert!(json.get("failing_checks").is_none());
+        // gate_history should be absent (empty vec)
+        assert!(json.get("gate_history").is_none());
+    }
+
+    #[tokio::test]
+    async fn dashboard_task_detail_shows_gate_failure_report() {
+        let (state, _dir) = test_state();
+
+        {
+            let store = TaskStore::new(state.db());
+            let mut task = Task::new(
+                RepoName::new("loom"),
+                "Gate detail test".into(),
+                "description".into(),
+            );
+            task = store.insert(task).unwrap();
+            task.status = TaskStatus::Gate1Failed {
+                report: thrum_core::task::GateReport {
+                    level: thrum_core::task::GateLevel::Quality,
+                    checks: vec![thrum_core::task::CheckResult {
+                        name: "cargo_test".into(),
+                        passed: false,
+                        stdout: "test output".into(),
+                        stderr: "test failed: assertion".into(),
+                        exit_code: 1,
+                    }],
+                    passed: false,
+                    duration_secs: 7.2,
+                },
+            };
+            store.update(&task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/partials/task-detail/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+
+        // Should contain the gate failure section
+        assert!(
+            html.contains("Gate Failure Report"),
+            "should show gate failure header"
+        );
+        assert!(
+            html.contains("cargo_test"),
+            "should show failing check name"
+        );
+        assert!(html.contains("FAILED"), "should show FAILED status");
+    }
+
+    #[tokio::test]
+    async fn dashboard_task_row_tooltip_shows_failing_checks() {
+        let (state, _dir) = test_state();
+
+        {
+            let store = TaskStore::new(state.db());
+            let mut task = Task::new(RepoName::new("loom"), "Tooltip test".into(), "desc".into());
+            task = store.insert(task).unwrap();
+            task.status = TaskStatus::Gate1Failed {
+                report: thrum_core::task::GateReport {
+                    level: thrum_core::task::GateLevel::Quality,
+                    checks: vec![thrum_core::task::CheckResult {
+                        name: "cargo_clippy".into(),
+                        passed: false,
+                        stdout: String::new(),
+                        stderr: "error: lint".into(),
+                        exit_code: 1,
+                    }],
+                    passed: false,
+                    duration_secs: 2.0,
+                },
+            };
+            store.update(&task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/partials/tasks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+
+        // The tooltip should include the failing check name
+        assert!(
+            html.contains("Gate 1 failed: cargo_clippy"),
+            "task row tooltip should show failing check: {html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_task_response_includes_gate_history() {
+        let (state, _dir) = test_state();
+
+        {
+            let store = TaskStore::new(state.db());
+            let mut task = Task::new(RepoName::new("loom"), "History test".into(), "desc".into());
+            task = store.insert(task).unwrap();
+            // Simulate a previous gate failure stored in history
+            task.gate_history.push(thrum_core::task::GateReport {
+                level: thrum_core::task::GateLevel::Quality,
+                checks: vec![thrum_core::task::CheckResult {
+                    name: "cargo_fmt".into(),
+                    passed: false,
+                    stdout: String::new(),
+                    stderr: "formatting error".into(),
+                    exit_code: 1,
+                }],
+                passed: false,
+                duration_secs: 1.0,
+            });
+            task.retry_count = 1;
+            // Currently in gate1-failed again
+            task.status = TaskStatus::Gate1Failed {
+                report: thrum_core::task::GateReport {
+                    level: thrum_core::task::GateLevel::Quality,
+                    checks: vec![thrum_core::task::CheckResult {
+                        name: "cargo_clippy".into(),
+                        passed: false,
+                        stdout: String::new(),
+                        stderr: "clippy error".into(),
+                        exit_code: 1,
+                    }],
+                    passed: false,
+                    duration_secs: 2.0,
+                },
+            };
+            store.update(&task).unwrap();
+        }
+
+        let app = api_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // Current gate_report
+        assert!(json["gate_report"].is_object());
+        assert_eq!(json["gate_report"]["checks"][0]["name"], "cargo_clippy");
+
+        // Historical gate reports
+        let history = json["gate_history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["checks"][0]["name"], "cargo_fmt");
     }
 }

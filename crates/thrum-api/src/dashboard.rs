@@ -1101,6 +1101,48 @@ async fn task_detail_partial(
         );
     }
 
+    // Show current gate failure report if the task is in a gate-failed state
+    if let Some(report) = task.status.gate_report() {
+        html.push_str(
+            "<div class=\"gate-failure-section\" style=\"margin-top:12px;\">\
+             <details open>\
+             <summary style=\"cursor:pointer;font-weight:600;color:#ef4444;\">\
+             Gate Failure Report</summary>\
+             <div style=\"margin-top:8px;\">",
+        );
+        render_single_gate_report(&mut html, report, "detail");
+        html.push_str("</div></details></div>");
+    }
+
+    // Show historical gate reports from previous retries
+    if !task.gate_history.is_empty() {
+        html.push_str(
+            "<div class=\"gate-history-section\" style=\"margin-top:12px;\">\
+             <details>\
+             <summary style=\"cursor:pointer;font-weight:600;color:var(--text-muted);\">\
+             Previous Gate Reports (",
+        );
+        let _ = write!(html, "{}", task.gate_history.len());
+        html.push_str(
+            ")</summary>\
+             <div style=\"margin-top:8px;\">",
+        );
+        for (i, report) in task.gate_history.iter().enumerate() {
+            let prefix = format!("hist-{i}");
+            let _ = write!(
+                html,
+                "<div style=\"margin-bottom:8px;padding:4px 0;\
+                 border-bottom:1px solid var(--border);\">\
+                 <span style=\"font-size:11px;color:var(--text-muted);\">\
+                 Attempt {}</span>",
+                i + 1
+            );
+            render_single_gate_report(&mut html, report, &prefix);
+            html.push_str("</div>");
+        }
+        html.push_str("</div></details></div>");
+    }
+
     html.push_str("</div>");
     Ok(Html(html))
 }
@@ -1841,7 +1883,56 @@ const PIPELINE_STEPS: [(&str, &str, &str, &str); 9] = [
 ];
 
 /// Status badge tooltip text: explains the current state and what happens next.
-fn status_tooltip(status: &TaskStatus) -> &'static str {
+/// Build a tooltip string for the task status badge.
+///
+/// For gate-failed statuses, includes the names of the failing checks
+/// so users can see WHY the gate failed without expanding the row.
+fn status_tooltip_string(status: &TaskStatus) -> String {
+    match status {
+        TaskStatus::Gate1Failed { report } => {
+            let failed: Vec<&str> = report
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.as_str())
+                .collect();
+            if failed.is_empty() {
+                "Quality checks failed (fmt/clippy/test).".to_string()
+            } else {
+                format!("Gate 1 failed: {}", failed.join(", "))
+            }
+        }
+        TaskStatus::Gate2Failed { report } => {
+            let failed: Vec<&str> = report
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.as_str())
+                .collect();
+            if failed.is_empty() {
+                "Proof checks failed (Z3/Rocq).".to_string()
+            } else {
+                format!("Gate 2 failed: {}", failed.join(", "))
+            }
+        }
+        TaskStatus::Gate3Failed { report } => {
+            let failed: Vec<&str> = report
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.as_str())
+                .collect();
+            if failed.is_empty() {
+                "Integration checks failed.".to_string()
+            } else {
+                format!("Gate 3 failed: {}", failed.join(", "))
+            }
+        }
+        other => status_tooltip_static(other).to_string(),
+    }
+}
+
+fn status_tooltip_static(status: &TaskStatus) -> &'static str {
     match status {
         TaskStatus::Pending => "Queued for processing. An agent will claim this task next.",
         TaskStatus::Claimed { .. } => "An agent has claimed this task and will begin shortly.",
@@ -1978,7 +2069,7 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
         String::new()
     };
 
-    let badge_tip = status_tooltip(&task.status);
+    let badge_tip = escape_html(&status_tooltip_string(&task.status));
     let _ = write!(
         buf,
         "<tr id=\"task-row-{id}\" class=\"task-row\">\

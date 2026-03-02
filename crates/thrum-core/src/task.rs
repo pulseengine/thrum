@@ -285,6 +285,29 @@ impl TaskStatus {
     pub fn is_awaiting_ci(&self) -> bool {
         matches!(self, TaskStatus::AwaitingCI { .. })
     }
+
+    /// Extract the gate report if this status is a gate failure.
+    pub fn gate_report(&self) -> Option<&GateReport> {
+        match self {
+            TaskStatus::Gate1Failed { report }
+            | TaskStatus::Gate2Failed { report }
+            | TaskStatus::Gate3Failed { report } => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Get the names of failing checks if this is a gate failure.
+    pub fn failing_check_names(&self) -> Vec<&str> {
+        match self.gate_report() {
+            Some(report) => report
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.as_str())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A task in the autonomous development pipeline.
@@ -308,6 +331,12 @@ pub struct Task {
     /// How many times this task has been retried after gate failure.
     #[serde(default)]
     pub retry_count: u32,
+    /// History of gate failure reports across retry cycles.
+    ///
+    /// Each time a gate fails and the task is retried, the report is
+    /// appended here for comparison and convergence tracking.
+    #[serde(default)]
+    pub gate_history: Vec<GateReport>,
     /// Verification-tagged acceptance criteria with tracked results.
     ///
     /// Populated from `acceptance_criteria` during pre-dispatch audit.
@@ -345,6 +374,7 @@ impl Task {
             context_id: None,
             spec: None,
             retry_count: 0,
+            gate_history: Vec::new(),
             tagged_criteria: Vec::new(),
             depends_on: Vec::new(),
             batch_barrier: None,
@@ -514,5 +544,97 @@ mod tests {
             "custom-project".parse::<RepoName>().unwrap(),
             RepoName::new("custom-project")
         );
+    }
+
+    #[test]
+    fn gate_report_extracts_from_gate_failed_status() {
+        let report = GateReport {
+            level: GateLevel::Quality,
+            checks: vec![
+                CheckResult {
+                    name: "cargo_fmt".into(),
+                    passed: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                },
+                CheckResult {
+                    name: "cargo_clippy".into(),
+                    passed: false,
+                    stdout: String::new(),
+                    stderr: "error: unused variable".into(),
+                    exit_code: 1,
+                },
+            ],
+            passed: false,
+            duration_secs: 5.0,
+        };
+        let status = TaskStatus::Gate1Failed {
+            report: report.clone(),
+        };
+        assert!(status.gate_report().is_some());
+        assert_eq!(status.gate_report().unwrap().checks.len(), 2);
+        assert!(!status.gate_report().unwrap().passed);
+    }
+
+    #[test]
+    fn gate_report_returns_none_for_non_failed_status() {
+        assert!(TaskStatus::Pending.gate_report().is_none());
+        assert!(TaskStatus::Approved.gate_report().is_none());
+        assert!(
+            TaskStatus::Implementing {
+                branch: "test".into(),
+                started_at: Utc::now()
+            }
+            .gate_report()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn failing_check_names_returns_failed_checks() {
+        let status = TaskStatus::Gate1Failed {
+            report: GateReport {
+                level: GateLevel::Quality,
+                checks: vec![
+                    CheckResult {
+                        name: "cargo_fmt".into(),
+                        passed: true,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                    },
+                    CheckResult {
+                        name: "cargo_clippy".into(),
+                        passed: false,
+                        stdout: String::new(),
+                        stderr: "error".into(),
+                        exit_code: 1,
+                    },
+                    CheckResult {
+                        name: "cargo_test".into(),
+                        passed: false,
+                        stdout: String::new(),
+                        stderr: "test failed".into(),
+                        exit_code: 1,
+                    },
+                ],
+                passed: false,
+                duration_secs: 10.0,
+            },
+        };
+        let names = status.failing_check_names();
+        assert_eq!(names, vec!["cargo_clippy", "cargo_test"]);
+    }
+
+    #[test]
+    fn failing_check_names_empty_for_non_failed() {
+        assert!(TaskStatus::Pending.failing_check_names().is_empty());
+    }
+
+    #[test]
+    fn gate_history_preserved_on_new_task() {
+        let task = Task::new(RepoName::new("test"), "title".into(), "desc".into());
+        assert!(task.gate_history.is_empty());
     }
 }

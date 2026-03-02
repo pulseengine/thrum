@@ -2360,6 +2360,11 @@ pub mod pipeline {
             }
         };
 
+        // Preserve the current gate report in history before resetting status.
+        if let Some(report) = task.status.gate_report() {
+            task.gate_history.push(report.clone());
+        }
+
         task.retry_count += 1;
         task.status = TaskStatus::Pending;
         task.updated_at = Utc::now();
