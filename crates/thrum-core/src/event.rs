@@ -256,6 +256,53 @@ pub enum EventKind {
         error: String,
         trigger: SyncTrigger,
     },
+
+    // -- Task dependency events --
+    /// A task was blocked from dispatch because its dependencies are not satisfied.
+    TaskBlocked {
+        task_id: TaskId,
+        /// The task IDs that are still incomplete.
+        blocked_by: Vec<TaskId>,
+    },
+
+    /// A task's dependencies are now all satisfied — it is ready for dispatch.
+    TaskUnblocked {
+        task_id: TaskId,
+        /// The dependency that was just resolved (the last blocker).
+        resolved_by: TaskId,
+    },
+
+    /// A dependency cycle was detected in the task graph.
+    DependencyCycleDetected {
+        /// The task IDs involved in the cycle.
+        cycle: Vec<TaskId>,
+    },
+
+    /// A batch barrier has been reached — all tasks in a batch completed.
+    BatchBarrierReached {
+        /// The batch barrier name.
+        batch_name: String,
+        /// Number of tasks that completed in this batch.
+        tasks_completed: u32,
+    },
+
+    /// Post-merge compilation check ran between batch dispatches.
+    PostMergeCheckCompleted {
+        repo: RepoName,
+        passed: bool,
+        /// Which batch just completed (if batch barriers are in use).
+        after_batch: Option<String>,
+        duration_secs: f64,
+    },
+
+    /// Predicted file conflict detected between planned tasks.
+    PredictedConflictDetected {
+        task_a: TaskId,
+        task_b: TaskId,
+        /// The overlapping file path.
+        path: PathBuf,
+        severity: String,
+    },
 }
 
 /// What kind of file system change was detected.
@@ -565,6 +612,60 @@ impl std::fmt::Display for PipelineEvent {
                 error,
                 trigger,
             } => write!(f, "[{ts}] SYNC ({repo}): FAILED ({trigger}): {error}"),
+
+            EventKind::TaskBlocked {
+                task_id,
+                blocked_by,
+            } => {
+                let blockers: Vec<String> = blocked_by.iter().map(|t| t.to_string()).collect();
+                write!(f, "[{ts}] {task_id}: BLOCKED by [{}]", blockers.join(", "))
+            }
+
+            EventKind::TaskUnblocked {
+                task_id,
+                resolved_by,
+            } => write!(f, "[{ts}] {task_id}: UNBLOCKED (resolved by {resolved_by})"),
+
+            EventKind::DependencyCycleDetected { cycle } => {
+                let ids: Vec<String> = cycle.iter().map(|t| t.to_string()).collect();
+                write!(f, "[{ts}] DEPENDENCY CYCLE: [{}]", ids.join(" -> "))
+            }
+
+            EventKind::BatchBarrierReached {
+                batch_name,
+                tasks_completed,
+            } => write!(
+                f,
+                "[{ts}] BATCH BARRIER reached: {batch_name} ({tasks_completed} tasks completed)"
+            ),
+
+            EventKind::PostMergeCheckCompleted {
+                repo,
+                passed,
+                after_batch,
+                duration_secs,
+            } => {
+                let status = if *passed { "PASS" } else { "FAIL" };
+                let batch = after_batch
+                    .as_deref()
+                    .map(|b| format!(" after batch {b}"))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "[{ts}] POST-MERGE CHECK ({repo}): {status}{batch} ({duration_secs:.1}s)"
+                )
+            }
+
+            EventKind::PredictedConflictDetected {
+                task_a,
+                task_b,
+                path,
+                severity,
+            } => write!(
+                f,
+                "[{ts}] PREDICTED CONFLICT ({severity}): {} between {task_a} and {task_b}",
+                path.display()
+            ),
         }
     }
 }

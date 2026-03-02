@@ -1,3 +1,4 @@
+use crate::dependency::{BatchBarrier, TaskDependency};
 use crate::spec::Spec;
 use crate::verification::TaggedCriterion;
 use chrono::{DateTime, Utc};
@@ -314,6 +315,16 @@ pub struct Task {
     /// and accumulates verification results as gates run.
     #[serde(default)]
     pub tagged_criteria: Vec<TaggedCriterion>,
+    /// Tasks that must complete (reach Merged status) before this task
+    /// can be dispatched. Supports both hard (blocking) and soft (advisory)
+    /// dependency kinds.
+    #[serde(default)]
+    pub depends_on: Vec<TaskDependency>,
+    /// Optional batch barrier for grouping tasks into ordered waves.
+    /// All tasks sharing a batch barrier must complete before the next
+    /// batch is dispatched. Enables post-merge compilation checks between batches.
+    #[serde(default)]
+    pub batch_barrier: Option<BatchBarrier>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -335,6 +346,8 @@ impl Task {
             spec: None,
             retry_count: 0,
             tagged_criteria: Vec::new(),
+            depends_on: Vec::new(),
+            batch_barrier: None,
             created_at: now,
             updated_at: now,
         }
@@ -343,6 +356,19 @@ impl Task {
     /// Whether this task can be retried (under MAX_RETRIES).
     pub fn can_retry(&self) -> bool {
         self.retry_count < MAX_RETRIES
+    }
+
+    /// Whether this task has any hard (blocking) dependencies.
+    pub fn has_dependencies(&self) -> bool {
+        !self.depends_on.is_empty()
+    }
+
+    /// Check if all hard dependencies are satisfied (present in `completed` set).
+    pub fn dependencies_satisfied(&self, completed: &std::collections::HashSet<i64>) -> bool {
+        use crate::dependency::DependencyKind;
+        self.depends_on.iter().all(|dep| {
+            dep.kind == DependencyKind::SoftOrder || completed.contains(&dep.prerequisite.0)
+        })
     }
 
     /// Branch name for this task's implementation.

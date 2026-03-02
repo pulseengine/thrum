@@ -430,6 +430,13 @@ async fn dispatch_batch(
     let mut dispatched = 0;
     let use_worktrees = config.per_repo_limit > 1;
 
+    // Compute completed task IDs for dependency checking.
+    let task_store = TaskStore::new(&ctx.db);
+    let completed_ids = task_store.completed_task_ids()?;
+
+    // Emit predicted conflict warnings for tasks that are about to be dispatched.
+    emit_predicted_conflicts(&task_store, &ctx.event_bus, repo_filter)?;
+
     for &category in &categories {
         loop {
             // Check global capacity
@@ -438,9 +445,14 @@ async fn dispatch_batch(
                 Err(_) => break, // At capacity
             };
 
-            // Try to claim a task
+            // Try to claim a task, respecting dependency ordering
             let task_store = TaskStore::new(&ctx.db);
-            let claimed = task_store.claim_next("pre-dispatch", category, repo_filter)?;
+            let claimed = task_store.claim_next_with_deps(
+                "pre-dispatch",
+                category,
+                repo_filter,
+                &completed_ids,
+            )?;
 
             let task = match claimed {
                 Some(t) => t,
@@ -782,6 +794,98 @@ async fn run_agent_task(
     }
 
     result
+}
+
+/// Emit predicted conflict warnings for tasks about to be dispatched.
+///
+/// Uses the file lists from task specs/plans to detect potential overlaps
+/// before tasks start running, giving the engine (and humans) early warning.
+fn emit_predicted_conflicts(
+    task_store: &TaskStore,
+    event_bus: &EventBus,
+    repo_filter: Option<&RepoName>,
+) -> Result<()> {
+    let tasks = task_store.list(Some("pending"), repo_filter)?;
+    let conflicts = thrum_core::dependency::predict_conflicts(&tasks);
+
+    for conflict in &conflicts {
+        event_bus.emit(EventKind::PredictedConflictDetected {
+            task_a: conflict.task_a.clone(),
+            task_b: conflict.task_b.clone(),
+            path: conflict.path.clone(),
+            severity: conflict.severity.to_string(),
+        });
+    }
+
+    if !conflicts.is_empty() {
+        tracing::warn!(
+            count = conflicts.len(),
+            "predicted file conflicts between pending tasks"
+        );
+    }
+
+    Ok(())
+}
+
+/// Run a post-merge compilation check for a repository.
+///
+/// After a batch of tasks merges, verifies the repo still compiles by
+/// running its configured build command. This prevents broken cross-references
+/// (like the convergence module issue) from propagating to the next batch.
+pub async fn run_post_merge_check(
+    repos_config: &ReposConfig,
+    repo_name: &RepoName,
+    after_batch: Option<&str>,
+    event_bus: &EventBus,
+) -> Result<bool> {
+    let repo_config = repos_config
+        .get(repo_name)
+        .context(format!("no config for repo {repo_name}"))?;
+
+    let start = std::time::Instant::now();
+    let build_cmd = &repo_config.build_cmd;
+
+    tracing::info!(
+        repo = %repo_name,
+        command = %build_cmd,
+        "running post-merge compilation check"
+    );
+
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(build_cmd.as_str())
+        .current_dir(&repo_config.path)
+        .output()
+        .await
+        .context("failed to run post-merge build")?;
+
+    let duration_secs = start.elapsed().as_secs_f64();
+    let passed = output.status.success();
+
+    event_bus.emit(EventKind::PostMergeCheckCompleted {
+        repo: repo_name.clone(),
+        passed,
+        after_batch: after_batch.map(String::from),
+        duration_secs,
+    });
+
+    if !passed {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::error!(
+            repo = %repo_name,
+            duration = duration_secs,
+            "post-merge compilation check FAILED: {}",
+            stderr.chars().take(500).collect::<String>()
+        );
+    } else {
+        tracing::info!(
+            repo = %repo_name,
+            duration = duration_secs,
+            "post-merge compilation check passed"
+        );
+    }
+
+    Ok(passed)
 }
 
 /// Pipeline functions extracted for sharing between sequential and parallel paths.

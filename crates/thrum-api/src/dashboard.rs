@@ -83,6 +83,10 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
             get(traceability_partial),
         )
         .route("/dashboard/tasks/{id}/spec", post(update_spec_action))
+        .route(
+            "/dashboard/partials/dependencies",
+            get(dependencies_partial),
+        )
         .route("/dashboard/a2a/send", post(a2a_send_action))
 }
 
@@ -1948,13 +1952,39 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
         ""
     };
 
+    // Dependency indicators
+    let dep_info = if task.has_dependencies() {
+        let dep_ids: Vec<String> = task
+            .depends_on
+            .iter()
+            .map(|d| d.prerequisite.to_string())
+            .collect();
+        format!(
+            " <span class=\"badge badge-pending\" title=\"Depends on: {}\">dep:{}</span>",
+            dep_ids.join(", "),
+            task.depends_on.len()
+        )
+    } else {
+        String::new()
+    };
+
+    let batch_info = if let Some(ref barrier) = task.batch_barrier {
+        format!(
+            " <span class=\"badge badge-implementing\" title=\"Batch: {}\">B{}</span>",
+            escape_html(&barrier.name),
+            barrier.order
+        )
+    } else {
+        String::new()
+    };
+
     let badge_tip = status_tooltip(&task.status);
     let _ = write!(
         buf,
         "<tr id=\"task-row-{id}\" class=\"task-row\">\
          <td class=\"task-id\">TASK-{id:04}</td>\
          <td>{repo}</td>\
-         <td>{title}</td>\
+         <td>{title}{dep_info}{batch_info}</td>\
          <td><span class=\"badge badge-{label}\" title=\"{badge_tip}\">{label}</span></td>\
          <td><div class=\"timeline\">{timeline}</div></td>\
          <td><span class=\"{retry_class}\" title=\"{retries} of {max_retries} retries used\">\
@@ -2039,6 +2069,180 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
     );
 
     buf.push_str("</div></td></tr>");
+}
+
+/// GET /dashboard/partials/dependencies — dependency graph visualization
+/// and conflict warnings between tasks.
+async fn dependencies_partial(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Html<String>, DashboardError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let tasks = store.list(None, None)?;
+
+    let mut html = String::with_capacity(4096);
+
+    if tasks.is_empty() {
+        html.push_str("<div class=\"empty\">No tasks to analyze</div>");
+        return Ok(Html(html));
+    }
+
+    // Build dependency graph
+    let graph = thrum_core::dependency::DependencyGraph::from_tasks(&tasks);
+
+    // Check for cycles
+    if let Some(cycle) = graph.find_cycle() {
+        html.push_str("<div class=\"conflict-warning\">");
+        html.push_str("<strong>\u{26a0} Dependency Cycle Detected:</strong> ");
+        let cycle_str: Vec<String> = cycle.iter().map(|id| format!("TASK-{id:04}")).collect();
+        let _ = write!(html, "{}", cycle_str.join(" \u{2192} "));
+        html.push_str("</div>");
+    }
+
+    // Predicted file conflicts
+    let pending_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Pending))
+        .cloned()
+        .collect();
+    let conflicts = thrum_core::dependency::predict_conflicts(&pending_tasks);
+
+    if !conflicts.is_empty() {
+        html.push_str("<div class=\"conflict-section\">");
+        html.push_str("<h4>\u{26a0} Predicted File Conflicts</h4>");
+        html.push_str("<table class=\"task-table\"><thead><tr>");
+        html.push_str("<th>File</th><th>Task A</th><th>Task B</th><th>Severity</th>");
+        html.push_str("</tr></thead><tbody>");
+
+        for conflict in &conflicts {
+            let path_esc = escape_html(&conflict.path.display().to_string());
+            let _ = write!(
+                html,
+                "<tr>\
+                 <td><code>{path_esc}</code></td>\
+                 <td>{}</td>\
+                 <td>{}</td>\
+                 <td><span class=\"badge badge-gate1-failed\">{}</span></td>\
+                 </tr>",
+                conflict.task_a, conflict.task_b, conflict.severity,
+            );
+        }
+        html.push_str("</tbody></table></div>");
+    }
+
+    // Dependency graph visualization (text-based DAG)
+    let completed: std::collections::HashSet<i64> = tasks
+        .iter()
+        .filter(|t| t.status.is_terminal())
+        .map(|t| t.id.0)
+        .collect();
+
+    let has_deps: Vec<_> = tasks.iter().filter(|t| !t.depends_on.is_empty()).collect();
+
+    if has_deps.is_empty() && conflicts.is_empty() {
+        html.push_str("<div class=\"empty\">No dependencies or conflicts configured</div>");
+        return Ok(Html(html));
+    }
+
+    if !has_deps.is_empty() {
+        html.push_str("<div class=\"dependency-graph\">");
+        html.push_str("<h4>Task Dependencies</h4>");
+        html.push_str("<table class=\"task-table\"><thead><tr>");
+        html.push_str("<th>Task</th><th>Depends On</th><th>Status</th><th>Ready</th>");
+        html.push_str("</tr></thead><tbody>");
+
+        for task in &has_deps {
+            let deps_str: Vec<String> = task
+                .depends_on
+                .iter()
+                .map(|d| {
+                    let kind = &d.kind;
+                    format!("{} ({})", d.prerequisite, kind)
+                })
+                .collect();
+
+            let is_ready = task.dependencies_satisfied(&completed);
+            let ready_badge = if is_ready {
+                "<span class=\"badge badge-merged\">\u{2713} ready</span>"
+            } else {
+                "<span class=\"badge badge-pending\">\u{23f3} blocked</span>"
+            };
+
+            let title_esc = escape_html(&task.title);
+            let _ = write!(
+                html,
+                "<tr>\
+                 <td><strong>{}</strong><br><small>{title_esc}</small></td>\
+                 <td>{}</td>\
+                 <td><span class=\"badge badge-{}\">{}</span></td>\
+                 <td>{ready_badge}</td>\
+                 </tr>",
+                task.id,
+                deps_str.join(", "),
+                task.status.label(),
+                task.status.label(),
+            );
+        }
+
+        html.push_str("</tbody></table></div>");
+    }
+
+    // Batch barrier visualization
+    let batched: Vec<_> = tasks.iter().filter(|t| t.batch_barrier.is_some()).collect();
+
+    if !batched.is_empty() {
+        html.push_str("<div class=\"batch-section\">");
+        html.push_str("<h4>Batch Barriers</h4>");
+
+        let mut batches: std::collections::HashMap<u32, Vec<&thrum_core::task::Task>> =
+            std::collections::HashMap::new();
+        for task in &batched {
+            if let Some(ref barrier) = task.batch_barrier {
+                batches.entry(barrier.order).or_default().push(task);
+            }
+        }
+
+        let mut orders: Vec<u32> = batches.keys().copied().collect();
+        orders.sort();
+
+        for order in orders {
+            let batch_tasks = &batches[&order];
+            let batch_name = batch_tasks
+                .first()
+                .and_then(|t| t.batch_barrier.as_ref())
+                .map(|b| b.name.as_str())
+                .unwrap_or("unnamed");
+
+            let all_done = batch_tasks.iter().all(|t| completed.contains(&t.id.0));
+            let status = if all_done {
+                "\u{2705} complete"
+            } else {
+                "\u{23f3} in progress"
+            };
+
+            let _ = write!(
+                html,
+                "<div class=\"batch-group\">\
+                 <strong>Batch {order}: {}</strong> — {status}<br>",
+                escape_html(batch_name),
+            );
+
+            for task in batch_tasks {
+                let _ = write!(
+                    html,
+                    "<span class=\"badge badge-{}\" style=\"margin:2px\">{}: {}</span> ",
+                    task.status.label(),
+                    task.id,
+                    escape_html(&task.title),
+                );
+            }
+
+            html.push_str("</div>");
+        }
+        html.push_str("</div>");
+    }
+
+    Ok(Html(html))
 }
 
 /// Minimal HTML escaping for dynamic content.

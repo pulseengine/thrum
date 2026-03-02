@@ -6,6 +6,7 @@ pub mod ci;
 pub mod consistency;
 pub mod convergence;
 pub mod coordination;
+pub mod dependency;
 pub mod event;
 pub mod gate;
 pub mod harness;

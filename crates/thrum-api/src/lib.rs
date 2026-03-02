@@ -125,6 +125,11 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
             "/api/v1/tasks/{id}/spec",
             get(get_task_spec).post(set_task_spec),
         )
+        .route(
+            "/api/v1/tasks/{id}/dependencies",
+            post(add_dependency).get(get_dependencies),
+        )
+        .route("/api/v1/dependencies/graph", get(dependency_graph))
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/records", get(list_trace_records))
         .route("/api/v1/traces/matrix", get(trace_matrix))
@@ -304,8 +309,25 @@ struct TaskResponse {
     /// `None` if no tagged criteria are present.
     #[serde(skip_serializing_if = "Option::is_none")]
     verification_report: Option<thrum_core::verification::VerificationReport>,
+    /// Task dependency ordering — IDs of tasks that must finish first.
+    depends_on: Vec<DependencyInfo>,
+    /// Batch barrier for grouping tasks into ordered waves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_barrier: Option<BatchBarrierInfo>,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Serialize)]
+struct DependencyInfo {
+    prerequisite: i64,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct BatchBarrierInfo {
+    name: String,
+    order: u32,
 }
 
 impl From<Task> for TaskResponse {
@@ -318,6 +340,18 @@ impl From<Task> for TaskResponse {
                 &t.tagged_criteria,
             ))
         };
+        let depends_on = t
+            .depends_on
+            .iter()
+            .map(|d| DependencyInfo {
+                prerequisite: d.prerequisite.0,
+                kind: d.kind.to_string(),
+            })
+            .collect();
+        let batch_barrier = t.batch_barrier.as_ref().map(|b| BatchBarrierInfo {
+            name: b.name.clone(),
+            order: b.order,
+        });
         Self {
             id: t.id.0,
             repo: t.repo.to_string(),
@@ -329,6 +363,8 @@ impl From<Task> for TaskResponse {
             acceptance_criteria: t.acceptance_criteria,
             tagged_criteria: t.tagged_criteria,
             verification_report,
+            depends_on,
+            batch_barrier,
             created_at: t.created_at.to_rfc3339(),
             updated_at: t.updated_at.to_rfc3339(),
         }
@@ -378,12 +414,26 @@ struct CreateTaskRequest {
     requirement_id: Option<String>,
     #[serde(default)]
     acceptance_criteria: Vec<String>,
+    /// Task IDs this task depends on (hard dependencies by default).
+    #[serde(default)]
+    depends_on: Vec<i64>,
+    /// Optional batch barrier for grouping tasks.
+    #[serde(default)]
+    batch_barrier: Option<CreateBatchBarrier>,
+}
+
+#[derive(Deserialize)]
+struct CreateBatchBarrier {
+    name: String,
+    order: u32,
 }
 
 async fn create_task(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskResponse>), AppError> {
+    use thrum_core::dependency::{BatchBarrier, TaskDependency};
+
     let repo_name = RepoName::new(&req.repo);
 
     let db = state.db();
@@ -395,6 +445,18 @@ async fn create_task(
     task.acceptance_criteria = thrum_core::verification::enrich_criteria(&req.acceptance_criteria);
     let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
     task.tagged_criteria = audit.tagged_criteria;
+
+    // Set up dependencies
+    task.depends_on = req
+        .depends_on
+        .iter()
+        .map(|&id| TaskDependency::hard(TaskId(id)))
+        .collect();
+
+    // Set up batch barrier
+    if let Some(bb) = req.batch_barrier {
+        task.batch_barrier = Some(BatchBarrier::new(bb.name, bb.order));
+    }
 
     let task = store.insert(task)?;
     Ok((StatusCode::CREATED, Json(TaskResponse::from(task))))
@@ -497,6 +559,205 @@ async fn set_task_spec(
     store.update(&task)?;
 
     Ok(Json(TaskResponse::from(task)))
+}
+
+// ─── Dependencies ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct AddDependencyRequest {
+    prerequisite_id: i64,
+    #[serde(default = "default_dep_kind")]
+    kind: String,
+}
+
+fn default_dep_kind() -> String {
+    "hard".into()
+}
+
+/// POST /api/v1/tasks/{id}/dependencies — add a dependency.
+async fn add_dependency(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<AddDependencyRequest>,
+) -> Result<Json<TaskResponse>, AppError> {
+    use thrum_core::dependency::{DependencyKind, TaskDependency};
+
+    let db = state.db();
+    let store = TaskStore::new(db);
+
+    let mut task = store
+        .get(&TaskId(id))?
+        .ok_or_else(|| AppError::internal(format!("task {id} not found")))?;
+
+    // Verify the prerequisite task exists
+    store.get(&TaskId(req.prerequisite_id))?.ok_or_else(|| {
+        AppError::internal(format!(
+            "prerequisite task {} not found",
+            req.prerequisite_id
+        ))
+    })?;
+
+    // Prevent self-dependency
+    if req.prerequisite_id == id {
+        return Err(AppError::internal("task cannot depend on itself"));
+    }
+
+    let kind = match req.kind.as_str() {
+        "soft" => DependencyKind::SoftOrder,
+        _ => DependencyKind::MustFinishBefore,
+    };
+
+    // Check for duplicate
+    let already_exists = task
+        .depends_on
+        .iter()
+        .any(|d| d.prerequisite.0 == req.prerequisite_id);
+    if !already_exists {
+        task.depends_on.push(TaskDependency {
+            prerequisite: TaskId(req.prerequisite_id),
+            kind,
+        });
+
+        // Check for cycles in the resulting graph
+        let all_tasks = store.list(None, None)?;
+        let mut check_tasks = all_tasks;
+        // Update the task in the list for the cycle check
+        if let Some(pos) = check_tasks.iter().position(|t| t.id.0 == id) {
+            check_tasks[pos] = task.clone();
+        }
+        let graph = thrum_core::dependency::DependencyGraph::from_tasks(&check_tasks);
+        if graph.find_cycle().is_some() {
+            return Err(AppError::internal(format!(
+                "adding dependency on TASK-{:04} would create a cycle",
+                req.prerequisite_id
+            )));
+        }
+
+        task.updated_at = Utc::now();
+        store.update(&task)?;
+    }
+
+    Ok(Json(TaskResponse::from(task)))
+}
+
+/// GET /api/v1/tasks/{id}/dependencies — get dependencies for a task.
+async fn get_dependencies(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<DependencyInfo>>, AppError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+
+    let task = store
+        .get(&TaskId(id))?
+        .ok_or_else(|| AppError::internal(format!("task {id} not found")))?;
+
+    let deps: Vec<DependencyInfo> = task
+        .depends_on
+        .iter()
+        .map(|d| DependencyInfo {
+            prerequisite: d.prerequisite.0,
+            kind: d.kind.to_string(),
+        })
+        .collect();
+
+    Ok(Json(deps))
+}
+
+/// GET /api/v1/dependencies/graph — full dependency graph with ordering info.
+#[derive(Serialize)]
+struct DependencyGraphResponse {
+    nodes: Vec<DependencyNodeInfo>,
+    edges: Vec<DependencyEdgeInfo>,
+    topological_order: Vec<i64>,
+    has_cycle: bool,
+    predicted_conflicts: Vec<PredictedConflictInfo>,
+}
+
+#[derive(Serialize)]
+struct DependencyNodeInfo {
+    id: i64,
+    title: String,
+    status: String,
+    is_ready: bool,
+}
+
+#[derive(Serialize)]
+struct DependencyEdgeInfo {
+    from: i64,
+    to: i64,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct PredictedConflictInfo {
+    task_a: i64,
+    task_b: i64,
+    path: String,
+    severity: String,
+}
+
+async fn dependency_graph(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<DependencyGraphResponse>, AppError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let tasks = store.list(None, None)?;
+
+    let completed: std::collections::HashSet<i64> = tasks
+        .iter()
+        .filter(|t| t.status.is_terminal())
+        .map(|t| t.id.0)
+        .collect();
+
+    let graph = thrum_core::dependency::DependencyGraph::from_tasks(&tasks);
+    let has_cycle = graph.find_cycle().is_some();
+    let topological_order = graph.topological_sort().unwrap_or_default();
+
+    let nodes: Vec<DependencyNodeInfo> = tasks
+        .iter()
+        .map(|t| DependencyNodeInfo {
+            id: t.id.0,
+            title: t.title.clone(),
+            status: t.status.label().to_string(),
+            is_ready: t.dependencies_satisfied(&completed),
+        })
+        .collect();
+
+    let mut edges = Vec::new();
+    for task in &tasks {
+        for dep in &task.depends_on {
+            edges.push(DependencyEdgeInfo {
+                from: dep.prerequisite.0,
+                to: task.id.0,
+                kind: dep.kind.to_string(),
+            });
+        }
+    }
+
+    let pending_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Pending))
+        .cloned()
+        .collect();
+    let conflicts = thrum_core::dependency::predict_conflicts(&pending_tasks);
+    let predicted_conflicts: Vec<PredictedConflictInfo> = conflicts
+        .iter()
+        .map(|c| PredictedConflictInfo {
+            task_a: c.task_a.0,
+            task_b: c.task_b.0,
+            path: c.path.display().to_string(),
+            severity: c.severity.to_string(),
+        })
+        .collect();
+
+    Ok(Json(DependencyGraphResponse {
+        nodes,
+        edges,
+        topological_order,
+        has_cycle,
+        predicted_conflicts,
+    }))
 }
 
 // ─── Diff ────────────────────────────────────────────────────────────────

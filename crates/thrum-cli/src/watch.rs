@@ -417,6 +417,65 @@ impl WatchApp {
                 self.engine_log
                     .push(format!("[SYNC] {repo}: FAILED ({trigger}): {error}"));
             }
+
+            // -- Dependency events --
+            EventKind::TaskBlocked {
+                task_id,
+                blocked_by,
+            } => {
+                let blockers: Vec<String> = blocked_by.iter().map(|t| t.to_string()).collect();
+                self.engine_log.push(format!(
+                    "[DEP] {task_id}: BLOCKED by [{}]",
+                    blockers.join(", ")
+                ));
+            }
+            EventKind::TaskUnblocked {
+                task_id,
+                resolved_by,
+            } => {
+                self.engine_log.push(format!(
+                    "[DEP] {task_id}: UNBLOCKED (resolved by {resolved_by})"
+                ));
+            }
+            EventKind::DependencyCycleDetected { cycle } => {
+                let ids: Vec<String> = cycle.iter().map(|t| t.to_string()).collect();
+                self.engine_log
+                    .push(format!("[DEP] CYCLE DETECTED: [{}]", ids.join(" -> ")));
+            }
+            EventKind::BatchBarrierReached {
+                batch_name,
+                tasks_completed,
+            } => {
+                self.engine_log.push(format!(
+                    "[BATCH] Barrier reached: {batch_name} ({tasks_completed} tasks)"
+                ));
+            }
+            EventKind::PostMergeCheckCompleted {
+                repo,
+                passed,
+                after_batch,
+                duration_secs,
+            } => {
+                let status = if *passed { "PASS" } else { "FAIL" };
+                let batch = after_batch
+                    .as_deref()
+                    .map(|b| format!(" after {b}"))
+                    .unwrap_or_default();
+                self.engine_log.push(format!(
+                    "[POST-MERGE] {repo}: {status}{batch} ({duration_secs:.1}s)"
+                ));
+            }
+            EventKind::PredictedConflictDetected {
+                task_a,
+                task_b,
+                path,
+                severity,
+            } => {
+                self.engine_log.push(format!(
+                    "[CONFLICT] Predicted ({severity}): {} between {task_a} and {task_b}",
+                    path.display()
+                ));
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use redb::{Database, ReadableTable, TableDefinition};
+use std::collections::HashSet;
 use thrum_core::task::{RepoName, Task, TaskId, TaskStatus};
 
 /// Priority category for claiming the next task.
@@ -219,6 +220,87 @@ impl<'a> TaskStore<'a> {
         }
         write_txn.commit()?;
         Ok(existed)
+    }
+
+    /// Get all task IDs that have reached a terminal/merged status.
+    ///
+    /// Used for dependency resolution: a task's dependencies are "satisfied"
+    /// when all prerequisite tasks appear in this set.
+    pub fn completed_task_ids(&self) -> Result<HashSet<i64>> {
+        let read_txn = self.db.begin_read()?;
+        let tasks = read_txn.open_table(TASKS_TABLE)?;
+        let mut completed = HashSet::new();
+
+        let iter = tasks.iter()?;
+        for entry in iter {
+            let (key, value) = entry?;
+            let task: Task = serde_json::from_str(value.value())?;
+            if task.status.is_terminal() {
+                completed.insert(key.value());
+            }
+        }
+
+        Ok(completed)
+    }
+
+    /// Atomically claim the next eligible task, respecting dependencies.
+    ///
+    /// Like [`claim_next`] but skips tasks whose dependencies are not yet satisfied.
+    /// Uses the `completed` set to determine which prerequisites have finished.
+    pub fn claim_next_with_deps(
+        &self,
+        agent_id: &str,
+        category: ClaimCategory,
+        repo_filter: Option<&RepoName>,
+        completed: &HashSet<i64>,
+    ) -> Result<Option<Task>> {
+        let write_txn = self.db.begin_write()?;
+        let result = {
+            let mut tasks = write_txn.open_table(TASKS_TABLE)?;
+
+            let mut candidate: Option<Task> = None;
+            {
+                let iter = tasks.iter()?;
+                for entry in iter {
+                    let (_, value) = entry?;
+                    let task: Task = serde_json::from_str(value.value())?;
+
+                    if let Some(repo) = repo_filter
+                        && &task.repo != repo
+                    {
+                        continue;
+                    }
+
+                    let eligible = match category {
+                        ClaimCategory::RetryableFailed => {
+                            task.status.is_claimable_retry() && task.can_retry()
+                        }
+                        ClaimCategory::Approved => task.status.is_claimable_approved(),
+                        ClaimCategory::Pending => task.status.is_claimable_pending(),
+                    };
+
+                    if eligible && task.dependencies_satisfied(completed) {
+                        candidate = Some(task);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(mut task) = candidate {
+                task.status = TaskStatus::Claimed {
+                    agent_id: agent_id.to_string(),
+                    claimed_at: Utc::now(),
+                };
+                task.updated_at = Utc::now();
+                let json = serde_json::to_string(&task)?;
+                tasks.insert(task.id.0, json.as_str())?;
+                Some(task)
+            } else {
+                None
+            }
+        };
+        write_txn.commit()?;
+        Ok(result)
     }
 
     /// Count tasks by status.
@@ -468,6 +550,82 @@ mod tests {
             .unwrap();
         assert_eq!(claimed.title, "Failing");
         assert_eq!(claimed.status.label(), "claimed");
+    }
+
+    #[test]
+    fn completed_task_ids() {
+        let db = test_db();
+        let store = TaskStore::new(&db);
+
+        let mut t1 = store
+            .insert(Task::new(
+                RepoName::new("loom"),
+                "Task A".into(),
+                "d".into(),
+            ))
+            .unwrap();
+        t1.status = TaskStatus::Merged {
+            commit_sha: "abc123".into(),
+        };
+        store.update(&t1).unwrap();
+
+        store
+            .insert(Task::new(
+                RepoName::new("loom"),
+                "Task B".into(),
+                "d".into(),
+            ))
+            .unwrap();
+
+        let completed = store.completed_task_ids().unwrap();
+        assert!(completed.contains(&1));
+        assert!(!completed.contains(&2));
+    }
+
+    #[test]
+    fn claim_next_with_deps_respects_dependencies() {
+        use thrum_core::dependency::TaskDependency;
+
+        let db = test_db();
+        let store = TaskStore::new(&db);
+
+        // Task 1: no dependencies (should be claimable)
+        store
+            .insert(Task::new(
+                RepoName::new("loom"),
+                "Task A".into(),
+                "d".into(),
+            ))
+            .unwrap();
+
+        // Task 2: depends on Task 1 (should NOT be claimable until 1 is done)
+        let mut t2 = Task::new(RepoName::new("loom"), "Task B".into(), "d".into());
+        t2.depends_on = vec![TaskDependency::hard(TaskId(1))];
+        store.insert(t2).unwrap();
+
+        // With empty completed set, only Task A should be claimable
+        let completed = HashSet::new();
+        let claimed = store
+            .claim_next_with_deps("agent-1", ClaimCategory::Pending, None, &completed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.title, "Task A");
+
+        // Task B should not be claimable (dep not met)
+        let claimed2 = store
+            .claim_next_with_deps("agent-2", ClaimCategory::Pending, None, &completed)
+            .unwrap();
+        assert!(claimed2.is_none());
+
+        // After task 1 completes, task 2 becomes claimable
+        let mut completed_set = HashSet::new();
+        completed_set.insert(1i64);
+
+        let claimed3 = store
+            .claim_next_with_deps("agent-2", ClaimCategory::Pending, None, &completed_set)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed3.title, "Task B");
     }
 
     /// Spec is stored in task metadata and survives roundtrip through DB.
