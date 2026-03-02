@@ -1113,6 +1113,52 @@ mod tests {
     }
 
     #[test]
+    fn timeout_recovered_continued_with_partial_changes() {
+        // Covers the case where agent timed out but committed changes exist
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(9),
+            repo: RepoName::new("loom"),
+            role: "implementer".into(),
+            recovery_action: "continued-with-partial-changes".into(),
+            had_partial_changes: true,
+        });
+        let s = event.to_string();
+        assert!(s.contains("TASK-0009"));
+        assert!(s.contains("continued-with-partial-changes"));
+        assert!(s.contains("partial changes preserved"));
+    }
+
+    #[test]
+    fn timeout_recovered_salvaged_partial_work() {
+        // Covers the case where agent timed out with uncommitted work saved as WIP
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(10),
+            repo: RepoName::new("synth"),
+            role: "implementer".into(),
+            recovery_action: "salvaged-partial-work".into(),
+            had_partial_changes: true,
+        });
+        let s = event.to_string();
+        assert!(s.contains("salvaged-partial-work"));
+        assert!(s.contains("partial changes preserved"));
+    }
+
+    #[test]
+    fn timeout_recovered_review_retried_reduced_scope() {
+        // Covers the review retry with reduced scope
+        let event = PipelineEvent::new(EventKind::TimeoutRecovered {
+            task_id: TaskId(11),
+            repo: RepoName::new("loom"),
+            role: "reviewer".into(),
+            recovery_action: "review-retried-reduced-scope".into(),
+            had_partial_changes: false,
+        });
+        let s = event.to_string();
+        assert!(s.contains("review-retried-reduced-scope"));
+        assert!(!s.contains("partial changes preserved"));
+    }
+
+    #[test]
     fn timeout_recovered_serialize_roundtrip() {
         let event = PipelineEvent::new(EventKind::TimeoutRecovered {
             task_id: TaskId(7),

@@ -1705,12 +1705,13 @@ pub mod pipeline {
         // If the agent timed out or errored before committing, there may be
         // useful partial progress in the worktree. Committing it as WIP
         // preserves it on the branch so the next retry can continue.
-        let work_dir = repo_config.path.join(format!(
-            "worktrees/{}",
-            task.branch_name().replace('/', "_")
-        ));
-        if work_dir.exists() {
-            match crate::git::GitRepo::open(&work_dir) {
+        //
+        // Use repo_config.path directly: when a worktree is provided,
+        // with_work_dir() already set repo_config.path to the worktree path.
+        // Constructing a nested worktrees/ subpath would be wrong.
+        let effective_work_dir = repo_config.path.clone();
+        if effective_work_dir.exists() {
+            match crate::git::GitRepo::open(&effective_work_dir) {
                 Ok(g) => {
                     let reason = if result.timed_out {
                         "timed out".to_string()
@@ -1773,12 +1774,12 @@ pub mod pipeline {
         // IMPORTANT: default to has_changes=true on ANY error. It's better to
         // run gates on unchanged code than to silently discard real agent work.
         // Git status can fail due to index lock contention between concurrent agents.
-        let work_dir = repo_config.path.join(format!(
-            "worktrees/{}",
-            task.branch_name().replace('/', "_")
-        ));
-        let has_changes = if work_dir.exists() {
-            match crate::git::GitRepo::open(&work_dir) {
+        //
+        // Use repo_config.path directly: when a worktree is provided,
+        // with_work_dir() already set repo_config.path to the worktree path.
+        let change_check_dir = repo_config.path.clone();
+        let has_changes = if change_check_dir.exists() {
+            match crate::git::GitRepo::open(&change_check_dir) {
                 Ok(g) => {
                     // Retry once after a short delay if git status fails
                     // (transient index lock from concurrent agents).
@@ -1832,7 +1833,8 @@ pub mod pipeline {
                     if git_says_changes {
                         true
                     } else {
-                        let fs_has_changes = crate::git::has_modified_source_files(&work_dir);
+                        let fs_has_changes =
+                            crate::git::has_modified_source_files(&change_check_dir);
                         if fs_has_changes {
                             tracing::warn!(
                                 task_id = %task.id,
@@ -1846,7 +1848,7 @@ pub mod pipeline {
                     tracing::error!(
                         task_id = %task.id,
                         error = %e,
-                        work_dir = %work_dir.display(),
+                        work_dir = %change_check_dir.display(),
                         "failed to open worktree git repo — assuming has changes (fail-safe)"
                     );
                     true // fail-safe: assume changes exist
@@ -1869,10 +1871,29 @@ pub mod pipeline {
             }
         };
 
+        // Emit a TimeoutRecovered event when the agent timed out but there
+        // ARE changes to proceed with. The salvage block above only emits
+        // when uncommitted work was saved; this covers the case where the
+        // agent committed before timing out (committed changes, clean worktree).
+        if result.timed_out && has_changes {
+            tracing::info!(
+                task_id = %task.id,
+                "implementation timed out but changes detected — proceeding to gates"
+            );
+            event_bus.emit(EventKind::TimeoutRecovered {
+                task_id: task.id.clone(),
+                repo: task.repo.clone(),
+                role: "implementer".into(),
+                recovery_action: "continued-with-partial-changes".into(),
+                had_partial_changes: true,
+            });
+        }
+
         if !has_changes {
             tracing::error!(
                 task_id = %task.id,
                 exit_code = ?result.exit_code,
+                timed_out = result.timed_out,
                 "implementation produced no changes — failing task"
             );
             emit_state_change(event_bus, &task, "implementing", "gate1_failed");
@@ -1883,9 +1904,9 @@ pub mod pipeline {
                     false,
                     "",
                     format!(
-                        "Agent returned without making any changes (exit code: {:?}). \
+                        "Agent returned without making any changes (exit code: {:?}, timed_out: {}). \
                          This usually means the API rate limit was hit or the agent errored.",
-                        result.exit_code,
+                        result.exit_code, result.timed_out,
                     ),
                     result.exit_code.unwrap_or(-1),
                 )],

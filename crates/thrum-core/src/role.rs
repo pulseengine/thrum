@@ -277,6 +277,84 @@ mod tests {
     }
 
     #[test]
+    fn timeout_recovery_from_pipeline_toml_format() {
+        // Verify that timeout_recovery is properly deserialized from the
+        // pipeline.toml roles format (the actual config used in production).
+        let toml_str = r#"
+            [roles.implementer]
+            backend = "opus"
+            prompt_template = "agents/implementer.md"
+            budget_usd = 6.0
+            timeout_secs = 2400
+            timeout_recovery = "retry"
+
+            [roles.reviewer]
+            backend = "sonnet"
+            prompt_template = "agents/reviewer.md"
+            budget_usd = 1.0
+            timeout_secs = 300
+            timeout_recovery = "skip"
+
+            [roles.planner]
+            backend = "opus"
+            prompt_template = "agents/planner.md"
+            budget_usd = 1.0
+            timeout_secs = 300
+            timeout_recovery = "fail"
+
+            [roles.ci_fixer]
+            backend = "opus"
+            prompt_template = "agents/ci_fixer.md"
+            budget_usd = 3.0
+            timeout_secs = 600
+            timeout_recovery = "retry"
+        "#;
+
+        let config: RolesConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            config.get("implementer").unwrap().timeout_recovery,
+            TimeoutRecoveryStrategy::Retry
+        );
+        assert_eq!(
+            config.get("reviewer").unwrap().timeout_recovery,
+            TimeoutRecoveryStrategy::Skip
+        );
+        assert_eq!(
+            config.get("planner").unwrap().timeout_recovery,
+            TimeoutRecoveryStrategy::Fail
+        );
+        assert_eq!(
+            config.get("ci_fixer").unwrap().timeout_recovery,
+            TimeoutRecoveryStrategy::Retry
+        );
+    }
+
+    #[test]
+    fn timeout_recovery_defaults_when_omitted_from_toml() {
+        // When timeout_recovery is not specified in the TOML, it should
+        // default to Fail (the serde default). The method fallbacks
+        // (implementer() → Retry, reviewer() → Skip) provide role-specific
+        // defaults only when the role is entirely unconfigured.
+        let toml_str = r#"
+            [roles.implementer]
+            backend = "opus"
+            prompt_template = "agents/implementer.md"
+        "#;
+
+        let config: RolesConfig = toml::from_str(toml_str).unwrap();
+        // Directly accessed from the map: default is Fail
+        assert_eq!(
+            config.get("implementer").unwrap().timeout_recovery,
+            TimeoutRecoveryStrategy::Fail
+        );
+        // Accessed via method: reviewer is not in the map, so method fallback applies
+        assert_eq!(
+            config.reviewer().timeout_recovery,
+            TimeoutRecoveryStrategy::Skip
+        );
+    }
+
+    #[test]
     fn backend_config_deserialize() {
         let toml_str = r#"
             [[backends]]
