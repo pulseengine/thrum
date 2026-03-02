@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thrum_core::agent::{AgentId, AgentSession};
 use thrum_core::budget::BudgetTracker;
 use thrum_core::coordination::ConflictPolicy;
@@ -79,6 +79,73 @@ pub struct PipelineContext {
     pub conflict_policy: ConflictPolicy,
     /// Process tracker for graceful shutdown of spawned agent subprocesses.
     pub process_tracker: crate::shutdown::ProcessTracker,
+    /// Per-repo cooldown tracker: prevents dispatching tasks to a repo
+    /// that has recently experienced consecutive failures.
+    pub repo_cooldowns: RepoCooldownTracker,
+}
+
+/// Tracks per-repo cooldown state to prevent rapid retry churn.
+///
+/// When multiple tasks for the same repo fail in sequence, the engine applies
+/// an escalating cooldown before dispatching further work to that repo. This
+/// prevents burning through retries when a systemic issue (e.g., broken
+/// dependency, misconfigured toolchain) affects all tasks in a repo.
+#[derive(Clone, Default)]
+pub struct RepoCooldownTracker {
+    inner: Arc<Mutex<HashMap<String, RepoCooldownState>>>,
+}
+
+/// Internal per-repo cooldown state.
+struct RepoCooldownState {
+    last_failure: Instant,
+    consecutive_failures: u32,
+}
+
+/// Base cooldown in seconds per consecutive failure (capped at 300s).
+const REPO_COOLDOWN_BASE_SECS: u64 = 60;
+
+impl RepoCooldownTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a task failure for the given repo, incrementing its consecutive
+    /// failure count and resetting the cooldown timer.
+    pub async fn record_failure(&self, repo: &str) {
+        let mut map = self.inner.lock().await;
+        let state = map.entry(repo.to_string()).or_insert(RepoCooldownState {
+            last_failure: Instant::now(),
+            consecutive_failures: 0,
+        });
+        state.consecutive_failures += 1;
+        state.last_failure = Instant::now();
+    }
+
+    /// Clear cooldown state for a repo after a successful task completion.
+    pub async fn record_success(&self, repo: &str) {
+        let mut map = self.inner.lock().await;
+        map.remove(repo);
+    }
+
+    /// Check if a repo is currently in cooldown.
+    ///
+    /// Returns `Some(remaining_secs)` if the repo should not receive new tasks
+    /// yet, or `None` if dispatching is allowed.
+    pub async fn check_cooldown(&self, repo: &str) -> Option<u64> {
+        let map = self.inner.lock().await;
+        let state = map.get(repo)?;
+
+        // Scale: 1×base for 1 failure, 2×base for 2, 3×base for 3+, capped at 300s
+        let multiplier = state.consecutive_failures.clamp(1, 3) as u64;
+        let cooldown_secs = (multiplier * REPO_COOLDOWN_BASE_SECS).min(300);
+        let elapsed = state.last_failure.elapsed().as_secs();
+
+        if elapsed < cooldown_secs {
+            Some(cooldown_secs - elapsed)
+        } else {
+            None
+        }
+    }
 }
 
 /// Result of a single agent run.
@@ -479,6 +546,27 @@ async fn dispatch_batch(
                 }
             };
 
+            // Check per-repo cooldown: if this repo has consecutive failures,
+            // skip dispatching until the cooldown period expires.
+            if let Some(remaining_secs) = ctx.repo_cooldowns.check_cooldown(&repo_key).await {
+                tracing::info!(
+                    repo = %repo_key,
+                    remaining_secs,
+                    "repo in cooldown after consecutive failures, deferring dispatch"
+                );
+                ctx.event_bus.emit(EventKind::EngineLog {
+                    level: thrum_core::event::LogLevel::Info,
+                    message: format!(
+                        "repo '{}' in cooldown ({}s remaining) — deferring task {}",
+                        repo_key, remaining_secs, task.id
+                    ),
+                });
+                unclaim_task(&ctx.db, &task, category)?;
+                drop(repo_permit);
+                drop(global_permit);
+                break;
+            }
+
             // Generate agent ID and spawn
             let agent_id = AgentId::generate(&task.repo, &task.id);
             let repo_config = ctx
@@ -715,6 +803,10 @@ async fn run_agent_task(
         None
     };
 
+    // Capture identifiers before `task` is consumed by the pipeline.
+    let task_id = task.id.clone();
+    let task_repo = task.repo.to_string();
+
     let result = match category {
         ClaimCategory::RetryableFailed => {
             crate::parallel::pipeline::retry_task_pipeline(
@@ -791,6 +883,24 @@ async fn run_agent_task(
         && let Err(e) = std::fs::remove_file(profile)
     {
         tracing::debug!(error = %e, "seatbelt profile cleanup (non-fatal)");
+    }
+
+    // Update per-repo cooldown based on the pipeline outcome.
+    // Re-read the task from the store to see its final status.
+    if let Ok(Some(final_task)) = task_store.get(&task_id) {
+        if final_task.status.is_claimable_retry() {
+            ctx.repo_cooldowns.record_failure(&task_repo).await;
+            tracing::info!(
+                task_id = %task_id,
+                repo = %task_repo,
+                "recorded repo cooldown failure"
+            );
+        } else if final_task.status.is_terminal()
+            || final_task.status.is_reviewable()
+            || final_task.status.is_awaiting_ci()
+        {
+            ctx.repo_cooldowns.record_success(&task_repo).await;
+        }
     }
 
     result
@@ -950,6 +1060,27 @@ pub mod pipeline {
         rate_limit_patterns
             .iter()
             .any(|p| content_lower.contains(p))
+    }
+
+    /// Threshold for "rapid failure" detection: if an agent exits with an
+    /// error in less than this many seconds, it likely hit an immediate
+    /// configuration or permission issue rather than doing real work.
+    const RAPID_FAILURE_THRESHOLD_SECS: u64 = 30;
+
+    /// Extra cooldown (seconds) applied when a rapid failure is detected.
+    const RAPID_FAILURE_COOLDOWN_SECS: u64 = 120;
+
+    /// Check if an agent invocation failed rapidly (error exit in under 30s).
+    ///
+    /// Rapid failures indicate systemic issues (API keys, permissions, model
+    /// availability) that won't resolve on immediate retry. A cooldown period
+    /// prevents burning through retry budget on instant failures.
+    fn is_rapid_failure(result: &AiResponse, elapsed: &std::time::Duration) -> bool {
+        let failed = result.exit_code.is_some_and(|c| c != 0) && !result.timed_out;
+        if !failed {
+            return false;
+        }
+        elapsed.as_secs() < RAPID_FAILURE_THRESHOLD_SECS
     }
 
     /// Emit a task state change event.
@@ -1351,7 +1482,9 @@ pub mod pipeline {
             agent_id: AgentId::generate(&task.repo, &task.id),
             task_id: task.id.clone(),
         };
+        let invoke_start = std::time::Instant::now();
         let result = agent.invoke_streaming(&request, &streaming_ctx).await?;
+        let invoke_elapsed = invoke_start.elapsed();
 
         // Store the session ID for potential future retries (timeout/failure recovery).
         // This persists even if the invocation timed out — especially important then,
@@ -1403,6 +1536,27 @@ pub mod pipeline {
                 ),
             });
             tokio::time::sleep(std::time::Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS)).await;
+        } else if is_rapid_failure(&result, &invoke_elapsed) {
+            tracing::warn!(
+                task_id = %task.id,
+                elapsed_secs = invoke_elapsed.as_secs(),
+                exit_code = ?result.exit_code,
+                "rapid failure detected (exited <{}s) — cooling down for {}s",
+                RAPID_FAILURE_THRESHOLD_SECS,
+                RAPID_FAILURE_COOLDOWN_SECS
+            );
+            event_bus.emit(EventKind::EngineLog {
+                level: thrum_core::event::LogLevel::Warn,
+                message: format!(
+                    "TASK-{:04} rapid failure (exit {:?} in {}s). \
+                     Cooling down {}s before continuing.",
+                    task.id.0,
+                    result.exit_code,
+                    invoke_elapsed.as_secs(),
+                    RAPID_FAILURE_COOLDOWN_SECS,
+                ),
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(RAPID_FAILURE_COOLDOWN_SECS)).await;
         }
 
         // Salvage uncommitted partial work before checking for changes.
@@ -2319,24 +2473,31 @@ pub mod pipeline {
         // Exponential backoff: wait before retrying to avoid rapid churn.
         // This prevents burning through all retries in seconds when hitting
         // rate limits or transient API errors.
+        //
+        // NOTE: retry_count has NOT been incremented yet at this point, so
+        // we use (retry_count + 1) as the index. Index 0 in the schedule
+        // represents the initial run (no backoff), while every retry gets
+        // at least the minimum delay.
         {
-            let backoff_secs = RETRY_BACKOFF_SECS[task.retry_count.min(3) as usize];
-            if backoff_secs > 0 {
-                tracing::info!(
-                    task_id = %task.id,
-                    retry = task.retry_count,
-                    backoff_secs,
-                    "applying exponential backoff before retry"
-                );
-                event_bus.emit(EventKind::EngineLog {
-                    level: thrum_core::event::LogLevel::Info,
-                    message: format!(
-                        "TASK-{:04} retry {}/{}: backing off {}s before next attempt",
-                        task.id.0, task.retry_count, MAX_RETRIES, backoff_secs
-                    ),
-                });
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-            }
+            let backoff_idx = (task.retry_count + 1).min(3) as usize;
+            let backoff_secs = RETRY_BACKOFF_SECS[backoff_idx];
+            tracing::info!(
+                task_id = %task.id,
+                retry = task.retry_count + 1,
+                backoff_secs,
+                "applying exponential backoff before retry"
+            );
+            event_bus.emit(EventKind::EngineLog {
+                level: thrum_core::event::LogLevel::Info,
+                message: format!(
+                    "TASK-{:04} retry {}/{}: backing off {}s before next attempt",
+                    task.id.0,
+                    task.retry_count + 1,
+                    MAX_RETRIES,
+                    backoff_secs
+                ),
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
         }
 
         // Query failure-specific memories for THIS task only.
@@ -2903,10 +3064,130 @@ pub mod pipeline {
 
         #[test]
         fn backoff_schedule() {
-            assert_eq!(RETRY_BACKOFF_SECS[0], 0); // initial (no backoff)
+            assert_eq!(RETRY_BACKOFF_SECS[0], 0); // initial run (no backoff)
             assert_eq!(RETRY_BACKOFF_SECS[1], 30); // first retry
             assert_eq!(RETRY_BACKOFF_SECS[2], 120); // second retry
-            assert_eq!(RETRY_BACKOFF_SECS[3], 300); // third retry
+            assert_eq!(RETRY_BACKOFF_SECS[3], 300); // third+ retry
+        }
+
+        /// Verify the retry-count-to-backoff mapping used in retry_task_pipeline.
+        ///
+        /// retry_count has NOT been incremented when the backoff is computed,
+        /// so (retry_count + 1) is the index. This ensures every retry gets
+        /// at least the minimum delay (30s).
+        #[test]
+        fn backoff_index_maps_retry_count_correctly() {
+            fn backoff_for_retry(retry_count: u32) -> u64 {
+                let idx = (retry_count + 1).min(3) as usize;
+                RETRY_BACKOFF_SECS[idx]
+            }
+            assert_eq!(backoff_for_retry(0), 30);
+            assert_eq!(backoff_for_retry(1), 120);
+            assert_eq!(backoff_for_retry(2), 300);
+            assert_eq!(backoff_for_retry(9), 300);
+        }
+
+        // --- Rapid failure detection tests ---
+
+        #[test]
+        fn rapid_failure_fast_exit_with_error() {
+            let r = make_response(Some(1), "Error", false);
+            let elapsed = std::time::Duration::from_secs(5);
+            assert!(is_rapid_failure(&r, &elapsed));
+        }
+
+        #[test]
+        fn rapid_failure_not_triggered_on_slow_exit() {
+            let r = make_response(Some(1), "Error", false);
+            let elapsed = std::time::Duration::from_secs(60);
+            assert!(!is_rapid_failure(&r, &elapsed));
+        }
+
+        #[test]
+        fn rapid_failure_not_triggered_on_success() {
+            let r = make_response(Some(0), "Done", false);
+            let elapsed = std::time::Duration::from_secs(5);
+            assert!(!is_rapid_failure(&r, &elapsed));
+        }
+
+        #[test]
+        fn rapid_failure_not_triggered_on_timeout() {
+            let r = make_response(Some(-1), "", true);
+            let elapsed = std::time::Duration::from_secs(5);
+            assert!(!is_rapid_failure(&r, &elapsed));
+        }
+
+        #[test]
+        fn rapid_failure_boundary_at_threshold() {
+            let r = make_response(Some(1), "Error", false);
+            let at = std::time::Duration::from_secs(RAPID_FAILURE_THRESHOLD_SECS);
+            assert!(!is_rapid_failure(&r, &at));
+            let below = std::time::Duration::from_secs(RAPID_FAILURE_THRESHOLD_SECS - 1);
+            assert!(is_rapid_failure(&r, &below));
+        }
+    }
+
+    // --- RepoCooldownTracker tests (async) ---
+
+    #[cfg(test)]
+    mod cooldown_tests {
+        use super::super::RepoCooldownTracker;
+
+        #[tokio::test]
+        async fn repo_cooldown_no_cooldown_initially() {
+            let tracker = RepoCooldownTracker::new();
+            assert!(tracker.check_cooldown("test-repo").await.is_none());
+        }
+
+        #[tokio::test]
+        async fn repo_cooldown_active_after_failure() {
+            let tracker = RepoCooldownTracker::new();
+            tracker.record_failure("test-repo").await;
+            let remaining = tracker.check_cooldown("test-repo").await;
+            assert!(remaining.is_some());
+            assert!(remaining.unwrap() > 0);
+        }
+
+        #[tokio::test]
+        async fn repo_cooldown_cleared_on_success() {
+            let tracker = RepoCooldownTracker::new();
+            tracker.record_failure("test-repo").await;
+            assert!(tracker.check_cooldown("test-repo").await.is_some());
+            tracker.record_success("test-repo").await;
+            assert!(tracker.check_cooldown("test-repo").await.is_none());
+        }
+
+        #[tokio::test]
+        async fn repo_cooldown_independent_per_repo() {
+            let tracker = RepoCooldownTracker::new();
+            tracker.record_failure("repo-a").await;
+            assert!(tracker.check_cooldown("repo-a").await.is_some());
+            assert!(tracker.check_cooldown("repo-b").await.is_none());
+        }
+
+        #[tokio::test]
+        async fn repo_cooldown_consecutive_failures_scale() {
+            let tracker = RepoCooldownTracker::new();
+
+            tracker.record_failure("test-repo").await;
+            let r1 = tracker.check_cooldown("test-repo").await.unwrap();
+
+            tracker.record_failure("test-repo").await;
+            let r2 = tracker.check_cooldown("test-repo").await.unwrap();
+
+            tracker.record_failure("test-repo").await;
+            let r3 = tracker.check_cooldown("test-repo").await.unwrap();
+
+            // 4th failure: clamped to 3 * base (not 4 * base)
+            tracker.record_failure("test-repo").await;
+            let r4 = tracker.check_cooldown("test-repo").await.unwrap();
+
+            assert!(r1 <= r2, "r1={r1} should be <= r2={r2}");
+            assert!(r2 <= r3, "r2={r2} should be <= r3={r3}");
+            assert!(
+                (r3 as i64 - r4 as i64).unsigned_abs() <= 1,
+                "r3={r3} should be approx r4={r4} (clamped at 3)"
+            );
         }
 
         /// Planner produces a Spec stored in task metadata.

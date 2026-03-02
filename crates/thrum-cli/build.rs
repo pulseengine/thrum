@@ -71,6 +71,12 @@ fn main() {
 fn cmd(program: &str, args: &[&str]) -> String {
     Command::new(program)
         .args(args)
+        // Strip git env vars that leak from pre-commit hooks.
+        // GIT_INDEX_FILE points to a temporary staging index during commits,
+        // which causes git commands here to read from the wrong index.
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into())

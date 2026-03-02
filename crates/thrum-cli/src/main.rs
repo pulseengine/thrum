@@ -512,6 +512,7 @@ async fn main() -> Result<()> {
                 coordination,
                 conflict_policy,
                 process_tracker: thrum_runner::shutdown::ProcessTracker::new(),
+                repo_cooldowns: thrum_runner::parallel::RepoCooldownTracker::new(),
             });
 
             watch::run_watch_tui(ctx).await
@@ -943,6 +944,7 @@ async fn cmd_run_parallel(
         coordination,
         conflict_policy,
         process_tracker: process_tracker.clone(),
+        repo_cooldowns: thrum_runner::parallel::RepoCooldownTracker::new(),
     });
 
     let config = EngineConfig {
