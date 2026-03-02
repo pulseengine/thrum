@@ -794,6 +794,7 @@ pub mod pipeline {
     use chrono::Utc;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use thrum_core::agent::AgentId;
     use thrum_core::budget::{self, BudgetEntry, BudgetTracker, SessionType};
     use thrum_core::checkpoint::Checkpoint;
     use thrum_core::event::EventKind;
@@ -1207,7 +1208,12 @@ pub mod pipeline {
             request = request.with_sandbox_profile(profile.to_path_buf());
         }
 
-        let result = agent.invoke(&request).await?;
+        let streaming_ctx = crate::backend::StreamingContext {
+            event_bus: event_bus.clone(),
+            agent_id: AgentId::generate(&task.repo, &task.id),
+            task_id: task.id.clone(),
+        };
+        let result = agent.invoke_streaming(&request, &streaming_ctx).await?;
 
         // Store the session ID for potential future retries (timeout/failure recovery).
         // This persists even if the invocation timed out — especially important then,

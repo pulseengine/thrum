@@ -9,10 +9,13 @@
 //! Agent backends are preferred for implementation tasks.
 //! Chat backends are used for reviews, planning, and headless operation.
 
+use crate::event_bus::EventBus;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use thrum_core::agent::AgentId;
+use thrum_core::task::TaskId;
 
 /// Capability level of a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,19 @@ impl AiRequest {
     }
 }
 
+/// Context for streaming agent output as SSE events during invocation.
+///
+/// Provides the event bus and identifying information needed to emit
+/// `AgentOutput` events line-by-line as the subprocess produces output.
+pub struct StreamingContext {
+    /// Event bus for emitting pipeline events.
+    pub event_bus: EventBus,
+    /// The agent producing the output.
+    pub agent_id: AgentId,
+    /// The task being executed.
+    pub task_id: TaskId,
+}
+
 /// Trait for all AI backends (both agent and chat).
 #[async_trait]
 pub trait AiBackend: Send + Sync {
@@ -120,6 +136,20 @@ pub trait AiBackend: Send + Sync {
 
     /// Invoke the AI with a request.
     async fn invoke(&self, request: &AiRequest) -> Result<AiResponse>;
+
+    /// Invoke the AI with streaming output, emitting `AgentOutput` events
+    /// line-by-line through the event bus.
+    ///
+    /// Default implementation delegates to `invoke()` (no streaming).
+    /// Agent backends (ClaudeCliBackend, CliAgentBackend) override this
+    /// to use `run_cmd_streaming()` for real-time output.
+    async fn invoke_streaming(
+        &self,
+        request: &AiRequest,
+        _ctx: &StreamingContext,
+    ) -> Result<AiResponse> {
+        self.invoke(request).await
+    }
 
     /// Check if the backend is available (e.g., API key set, CLI installed).
     async fn health_check(&self) -> Result<()>;

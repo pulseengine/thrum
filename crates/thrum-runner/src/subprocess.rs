@@ -149,14 +149,27 @@ pub async fn run_cmd_streaming(
     timeout: Duration,
     event_bus: &EventBus,
     line_callback: LineCallback,
+    sandbox_profile: Option<&Path>,
 ) -> Result<SubprocessOutput> {
-    run_cmd_streaming_tracked(cmd, cwd, timeout, event_bus, line_callback, None).await
+    run_cmd_streaming_tracked(
+        cmd,
+        cwd,
+        timeout,
+        event_bus,
+        line_callback,
+        None,
+        sandbox_profile,
+    )
+    .await
 }
 
 /// Run a shell command with streaming output and process tracking.
 ///
 /// Like `run_cmd_streaming`, but registers the child PID with the
 /// `ProcessTracker` for graceful shutdown support.
+///
+/// When `sandbox_profile` is `Some` on macOS, wraps the command with
+/// `sandbox-exec -f <profile>` for seatbelt isolation.
 pub async fn run_cmd_streaming_tracked(
     cmd: &str,
     cwd: &Path,
@@ -164,20 +177,43 @@ pub async fn run_cmd_streaming_tracked(
     event_bus: &EventBus,
     line_callback: LineCallback,
     tracker: Option<&ProcessTracker>,
+    sandbox_profile: Option<&Path>,
 ) -> Result<SubprocessOutput> {
-    tracing::debug!(cmd, ?cwd, ?timeout, "spawning streaming subprocess");
+    tracing::debug!(
+        cmd,
+        ?cwd,
+        ?timeout,
+        sandbox = sandbox_profile.is_some(),
+        "spawning streaming subprocess"
+    );
 
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(cwd)
-        // Allow Claude CLI subprocess to run inside a parent Claude session.
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context(format!("failed to spawn: {cmd}"))?;
+    let mut child = if let Some(profile) = sandbox_profile.filter(|_| cfg!(target_os = "macos")) {
+        tracing::info!(profile = %profile.display(), "sandboxing streaming subprocess with seatbelt");
+        Command::new("sandbox-exec")
+            .arg("-f")
+            .arg(profile)
+            .arg("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context(format!("failed to spawn sandboxed: {cmd}"))?
+    } else {
+        Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context(format!("failed to spawn: {cmd}"))?
+    };
 
     // Register the child PID with the process tracker for shutdown coordination.
     let pid = child.id();

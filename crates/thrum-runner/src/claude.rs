@@ -7,13 +7,17 @@
 //! via `AiRequest::resume_session_id`, uses `--resume {id}` to continue
 //! the existing session, preserving agent context across retries.
 
-use crate::backend::{AiBackend, AiRequest, AiResponse, BackendCapability};
+use crate::backend::{AiBackend, AiRequest, AiResponse, BackendCapability, StreamingContext};
 use crate::shutdown::ProcessTracker;
-use crate::subprocess::{SubprocessOutput, run_cmd, run_cmd_with_sandbox_tracked};
+use crate::subprocess::{
+    LineCallback, SubprocessOutput, run_cmd, run_cmd_streaming_tracked,
+    run_cmd_with_sandbox_tracked,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thrum_core::event::{EventKind, OutputStream};
 
 /// Default timeout for a Claude session (20 minutes).
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(1200);
@@ -45,6 +49,40 @@ impl ClaudeCliBackend {
         self.process_tracker = Some(tracker);
         self
     }
+
+    /// Build the claude CLI command string from a request.
+    ///
+    /// Shared by both `invoke()` and `invoke_streaming()` to avoid duplication.
+    async fn build_cmd(&self, request: &AiRequest) -> Result<String> {
+        let mut cmd_parts = vec!["claude".to_string()];
+
+        if let Some(ref session_id) = request.resume_session_id {
+            cmd_parts.push("--resume".into());
+            cmd_parts.push(session_id.clone());
+            tracing::info!(session_id, "resuming Claude session");
+        }
+
+        cmd_parts.push("-p".into());
+
+        let escaped = request.prompt.replace('\'', "'\\''");
+        cmd_parts.push(format!("'{escaped}'"));
+        cmd_parts.push("--output-format".into());
+        cmd_parts.push("json".into());
+
+        if self.skip_permissions {
+            cmd_parts.push("--dangerously-skip-permissions".into());
+        }
+
+        if let Some(ref sys) = request.system_prompt {
+            let tmp =
+                std::env::temp_dir().join(format!("thrum-sysprompt-{}.md", std::process::id()));
+            tokio::fs::write(&tmp, sys).await?;
+            cmd_parts.push("--system-prompt".into());
+            cmd_parts.push(format!("'{}'", tmp.display()));
+        }
+
+        Ok(cmd_parts.join(" "))
+    }
 }
 
 #[async_trait]
@@ -63,37 +101,7 @@ impl AiBackend for ClaudeCliBackend {
 
     async fn invoke(&self, request: &AiRequest) -> Result<AiResponse> {
         let cwd = request.cwd.as_deref().unwrap_or(&self.default_cwd);
-
-        let mut cmd_parts = vec!["claude".to_string()];
-
-        // Session continuation: resume an existing session to preserve context
-        if let Some(ref session_id) = request.resume_session_id {
-            cmd_parts.push("--resume".into());
-            cmd_parts.push(session_id.clone());
-            tracing::info!(session_id, "resuming Claude session");
-        }
-
-        cmd_parts.push("-p".into());
-
-        let escaped = request.prompt.replace('\'', "'\\''");
-        cmd_parts.push(format!("'{escaped}'"));
-        cmd_parts.push("--output-format".into());
-        cmd_parts.push("json".into());
-
-        if self.skip_permissions {
-            cmd_parts.push("--dangerously-skip-permissions".into());
-        }
-
-        // Write system prompt to temp file if provided
-        if let Some(ref sys) = request.system_prompt {
-            let tmp =
-                std::env::temp_dir().join(format!("thrum-sysprompt-{}.md", std::process::id()));
-            tokio::fs::write(&tmp, sys).await?;
-            cmd_parts.push("--system-prompt".into());
-            cmd_parts.push(format!("'{}'", tmp.display()));
-        }
-
-        let cmd = cmd_parts.join(" ");
+        let cmd = self.build_cmd(request).await?;
         tracing::info!(prompt_len = request.prompt.len(), cwd = %cwd.display(), "invoking claude CLI");
 
         let output = run_cmd_with_sandbox_tracked(
@@ -102,6 +110,55 @@ impl AiBackend for ClaudeCliBackend {
             self.timeout,
             request.sandbox_profile.as_deref(),
             self.process_tracker.as_ref(),
+        )
+        .await?;
+        let (content, session_id) = parse_claude_output(&output);
+
+        Ok(AiResponse {
+            content,
+            model: "claude-opus-4-6".into(),
+            input_tokens: None,
+            output_tokens: None,
+            timed_out: output.timed_out,
+            exit_code: Some(output.exit_code),
+            session_id,
+        })
+    }
+
+    async fn invoke_streaming(
+        &self,
+        request: &AiRequest,
+        ctx: &StreamingContext,
+    ) -> Result<AiResponse> {
+        let cwd = request.cwd.as_deref().unwrap_or(&self.default_cwd);
+        let cmd = self.build_cmd(request).await?;
+        tracing::info!(
+            prompt_len = request.prompt.len(),
+            cwd = %cwd.display(),
+            "invoking claude CLI (streaming)"
+        );
+
+        // Build the line callback that emits AgentOutput events.
+        let event_bus = ctx.event_bus.clone();
+        let agent_id = ctx.agent_id.clone();
+        let task_id = ctx.task_id.clone();
+        let callback: LineCallback = Box::new(move |stream: OutputStream, line: &str| {
+            event_bus.emit(EventKind::AgentOutput {
+                agent_id: agent_id.clone(),
+                task_id: task_id.clone(),
+                stream,
+                line: line.to_string(),
+            });
+        });
+
+        let output = run_cmd_streaming_tracked(
+            &cmd,
+            cwd,
+            self.timeout,
+            &ctx.event_bus,
+            callback,
+            self.process_tracker.as_ref(),
+            request.sandbox_profile.as_deref(),
         )
         .await?;
         let (content, session_id) = parse_claude_output(&output);
