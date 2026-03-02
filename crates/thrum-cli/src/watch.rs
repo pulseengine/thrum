@@ -492,6 +492,19 @@ impl WatchApp {
                     "[TIMEOUT] {task_id}: {role} recovered via {recovery_action}{partial}"
                 ));
             }
+            // Dashboard-originated events: refresh the TUI display
+            EventKind::BudgetUpdated => {
+                self.engine_log
+                    .push("[DASHBOARD] Budget updated".to_string());
+            }
+            EventKind::MemoryUpdated => {
+                self.engine_log
+                    .push("[DASHBOARD] Memory modified".to_string());
+            }
+            EventKind::TaskDataChanged => {
+                self.engine_log
+                    .push("[DASHBOARD] Task data changed".to_string());
+            }
         }
     }
 

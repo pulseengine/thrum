@@ -24,18 +24,18 @@
             </div>
         </header>
 
-        <!-- Budget Usage — polls every 15s, morph preserves form state -->
+        <!-- Budget Usage — event-driven, refreshes on BudgetUpdated events -->
         <div id="budget-bar"
              hx-get="/dashboard/partials/budget"
-             hx-trigger="load, every 15s"
+             hx-trigger="load, refreshBudget"
              hx-swap="morph:innerHTML"
              hx-indicator="#poll-indicator">
         </div>
 
-        <!-- Status Counts — polls every 10s -->
+        <!-- Status Counts — event-driven, refreshes on task state changes -->
         <div id="status-counts"
              hx-get="/dashboard/partials/status"
-             hx-trigger="load, every 10s, refreshNow"
+             hx-trigger="load, refreshStatus"
              hx-swap="morph:innerHTML"
              hx-indicator="#poll-indicator">
         </div>
@@ -73,7 +73,7 @@
             </div>
         </details>
 
-        <!-- Task Queue — polls every 15s, morph preserves dropdowns/checkboxes -->
+        <!-- Task Queue — event-driven, refreshes on task state changes -->
         <div class="section">
             <h2 title="All tasks in the pipeline with their current status, retry count, and available actions. Tasks move through: Pending → Implementing → Gate 1 → Review → Gate 2 → Approval → Integration → Merged.">Task Queue</h2>
             <p class="section-description">Tasks progressing through the pipeline — click a row for details</p>
@@ -81,7 +81,7 @@
             <div id="task-action-result"></div>
             <div id="task-table"
                  hx-get="/dashboard/partials/tasks"
-                 hx-trigger="load, every 15s, refreshNow"
+                 hx-trigger="load, refreshTasks"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
@@ -107,36 +107,36 @@
             <div id="sync-log" class="event-log"></div>
         </div>
 
-        <!-- Memory Entries — polls every 30s, morph preserves form inputs -->
+        <!-- Memory Entries — event-driven, refreshes on MemoryUpdated events -->
         <div class="section">
             <h2 title="Persistent context entries used by agents across retries. Stores error patterns, architectural decisions, and contextual hints so agents learn from previous failures instead of repeating mistakes.">Memory</h2>
             <p class="section-description">Persistent context for agents — error patterns, decisions, and hints that carry across retries</p>
             <div id="memory-section"
                  hx-get="/dashboard/partials/memory"
-                 hx-trigger="load, every 30s"
+                 hx-trigger="load, refreshMemory"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
         </div>
 
-        <!-- Traceability — V-model visualization -->
+        <!-- Traceability — event-driven, refreshes on task state changes -->
         <div class="section">
             <h2>Traceability</h2>
             <div id="traceability-section"
                  hx-get="/dashboard/partials/traceability"
-                 hx-trigger="load, every 30s"
+                 hx-trigger="load, refreshTraceability"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
         </div>
 
-        <!-- Activity Log — recent traces polled + live events via SSE -->
+        <!-- Activity Log — event-driven, refreshes on pipeline events -->
         <div class="section">
             <h2 title="Pipeline events showing gate results (pass/fail), task state transitions, errors, and CI status updates. Generic infrastructure messages are filtered out — only meaningful pipeline activity is shown.">Pipeline Events</h2>
             <p class="section-description">Gate results, state transitions, and errors — filtered to meaningful pipeline activity</p>
             <div id="activity-log"
                  hx-get="/dashboard/partials/activity"
-                 hx-trigger="load, every 10s"
+                 hx-trigger="load, refreshActivity"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
@@ -160,6 +160,141 @@
     </div>
 
     <script>
+
+    // ── Form Protection Layer ────────────────────────────────────
+    // Prevents HTMX morph refreshes from destroying active user input.
+
+    function sectionHasActiveForm(sectionId) {
+        var section = document.getElementById(sectionId);
+        if (!section) return false;
+        // Check for focused inputs
+        if (section.contains(document.activeElement) &&
+            (document.activeElement.tagName === 'INPUT' ||
+             document.activeElement.tagName === 'TEXTAREA' ||
+             document.activeElement.tagName === 'SELECT')) {
+            return true;
+        }
+        // Check for checked bulk-action checkboxes
+        var checked = section.querySelectorAll('input[type="checkbox"]:checked');
+        if (checked.length > 0) return true;
+        // Check for open modals
+        var modals = document.querySelectorAll('.modal-backdrop.active');
+        if (modals.length > 0) return true;
+        return false;
+    }
+
+    function saveCheckboxState(sectionId) {
+        var section = document.getElementById(sectionId);
+        if (!section) return {};
+        var state = {};
+        section.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {
+            if (cb.checked && cb.name) {
+                state[cb.name + '_' + cb.value] = true;
+            }
+        });
+        return state;
+    }
+
+    function restoreCheckboxState(sectionId, state) {
+        var section = document.getElementById(sectionId);
+        if (!section) return;
+        section.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {
+            var key = cb.name + '_' + cb.value;
+            if (state[key]) cb.checked = true;
+        });
+    }
+
+    function safeRefreshSection(sectionId, eventName) {
+        if (sectionHasActiveForm(sectionId)) {
+            // Defer until forms are no longer active
+            if (!window._pendingRefreshes) window._pendingRefreshes = {};
+            window._pendingRefreshes[sectionId] = eventName;
+            return;
+        }
+        var el = document.getElementById(sectionId);
+        if (el) htmx.trigger(el, eventName);
+    }
+
+    function flushPendingRefreshes() {
+        if (!window._pendingRefreshes) return;
+        var pending = window._pendingRefreshes;
+        window._pendingRefreshes = {};
+        for (var sectionId in pending) {
+            if (!sectionHasActiveForm(sectionId)) {
+                var el = document.getElementById(sectionId);
+                if (el) htmx.trigger(el, pending[sectionId]);
+            }
+        }
+    }
+
+    // Flush pending refreshes when user finishes interacting with forms
+    document.addEventListener('focusout', function() {
+        setTimeout(flushPendingRefreshes, 100);
+    });
+
+    // ── Surgical Update Functions ────────────────────────────────
+    // Update specific data without full HTML round-trips.
+
+    function updateStatusCountsSurgically() {
+        fetch('/dashboard/api/status')
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                var el = document.getElementById('status-counts');
+                if (!el) return;
+                var spans = el.querySelectorAll('.stat-value');
+                // Only update if the section isn't being interacted with
+                if (!sectionHasActiveForm('status-counts')) {
+                    spans.forEach(function(span) {
+                        var label = span.previousElementSibling;
+                        if (!label) return;
+                        var text = label.textContent.toLowerCase().trim();
+                        if (text.includes('pending')) span.textContent = data.pending;
+                        else if (text.includes('active')) span.textContent = data.active;
+                        else if (text.includes('approval')) span.textContent = data.approval;
+                        else if (text.includes('merged')) span.textContent = data.merged;
+                        else if (text.includes('failed')) span.textContent = data.failed;
+                    });
+                }
+            })
+            .catch(function() {}); // silently fail — next event will retry
+    }
+
+    function updateBudgetSurgically() {
+        fetch('/dashboard/api/budget')
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                var bar = document.getElementById('budget-bar');
+                if (!bar) return;
+                var pct = data.ceiling > 0 ? (data.spent / data.ceiling * 100) : 0;
+                var fill = bar.querySelector('.budget-fill');
+                if (fill) fill.style.width = Math.min(pct, 100) + '%';
+                var label = bar.querySelector('.budget-label');
+                if (label) label.textContent = '$' + data.spent.toFixed(2) + ' / $' + data.ceiling.toFixed(2);
+            })
+            .catch(function() {});
+    }
+
+    // ── Debounced Refresh Timers ─────────────────────────────────
+    // Batch rapid events to avoid excessive DOM updates.
+
+    var _taskRefreshTimer = null;
+    var _traceRefreshTimer = null;
+    var _activityRefreshTimer = null;
+
+    function refreshAllSections() {
+        safeRefreshSection('task-table', 'refreshTasks');
+        safeRefreshSection('status-counts', 'refreshStatus');
+        safeRefreshSection('traceability-section', 'refreshTraceability');
+    }
+
+    function debouncedActivityRefresh() {
+        if (_activityRefreshTimer) clearTimeout(_activityRefreshTimer);
+        _activityRefreshTimer = setTimeout(function() {
+            _activityRefreshTimer = null;
+            safeRefreshSection('activity-log', 'refreshActivity');
+        }, 2000);
+    }
+
     // ── Task Actions (via fetch, not hx-post — morph-safe) ─────
     // Buttons rendered inside the morphed #task-table use onclick+fetch
     // because idiomorph morph cycles don't reliably bind hx-* attributes.
@@ -185,10 +320,8 @@
             })
             .then(function(html) {
                 showActionResult(html);
-                var taskTable = document.getElementById('task-table');
-                var statusCounts = document.getElementById('status-counts');
-                if (taskTable) htmx.trigger(taskTable, 'refreshNow');
-                if (statusCounts) htmx.trigger(statusCounts, 'refreshNow');
+                safeRefreshSection('task-table', 'refreshTasks');
+                safeRefreshSection('status-counts', 'refreshStatus');
             })
             .catch(function(err) {
                 // Build error message safely using DOM methods (no raw innerHTML)
@@ -207,15 +340,26 @@
             });
     }
 
-    // Show a result message in the action-result area, auto-clearing after timeout.
+    // Show a result message in the action-result area.
+    // Banners persist until the user dismisses them (no auto-clear timeout).
     function showActionResult(html) {
         var el = document.getElementById('task-action-result');
         if (!el) return;
         el.innerHTML = html;
-        setTimeout(function() {
-            var el2 = document.getElementById('task-action-result');
-            if (el2) el2.innerHTML = '';
-        }, 5000);
+        addDismissButton(el);
+    }
+
+    function addDismissButton(container) {
+        var results = container.querySelectorAll('.action-result');
+        results.forEach(function(r) {
+            if (r.querySelector('.action-dismiss')) return;
+            var btn = document.createElement('button');
+            btn.className = 'action-dismiss';
+            btn.textContent = '\u00d7';
+            btn.title = 'Dismiss';
+            btn.onclick = function() { r.remove(); };
+            r.appendChild(btn);
+        });
     }
 
     function retryTask(taskId, btn) {
@@ -412,6 +556,10 @@
             var status = d.success ? 'OK' : 'FAIL';
             appendLog(d.success ? 'info' : 'error',
                 d.agent_id + ' finished (' + status + ', ' + d.elapsed_secs.toFixed(1) + 's)');
+            // Refresh task table and status on agent completion
+            safeRefreshSection('task-table', 'refreshTasks');
+            safeRefreshSection('status-counts', 'refreshStatus');
+            debouncedActivityRefresh();
         }
         else if (kind.TaskStateChange) {
             var d = kind.TaskStateChange;
@@ -422,9 +570,15 @@
                 }
             }
             appendLog('info', d.task_id + ' (' + d.repo + '): ' + d.from + ' \u2192 ' + d.to);
-            // Refresh task table and status counts immediately on state change
-            htmx.trigger(document.getElementById('task-table'), 'refreshNow');
-            htmx.trigger(document.getElementById('status-counts'), 'refreshNow');
+            // Debounced refresh to batch rapid state changes
+            if (_taskRefreshTimer) clearTimeout(_taskRefreshTimer);
+            _taskRefreshTimer = setTimeout(function() {
+                _taskRefreshTimer = null;
+                safeRefreshSection('task-table', 'refreshTasks');
+                safeRefreshSection('status-counts', 'refreshStatus');
+                safeRefreshSection('traceability-section', 'refreshTraceability');
+            }, 500);
+            debouncedActivityRefresh();
         }
         else if (kind.GateStarted) {
             var d = kind.GateStarted;
@@ -442,6 +596,11 @@
             appendLog(d.passed ? 'info' : 'error',
                 d.task_id + ': gate ' + d.level + ' ' + status +
                 ' (' + d.duration_secs.toFixed(1) + 's)');
+            // Refresh task table, status counts, and traceability on gate completion
+            safeRefreshSection('task-table', 'refreshTasks');
+            safeRefreshSection('status-counts', 'refreshStatus');
+            safeRefreshSection('traceability-section', 'refreshTraceability');
+            debouncedActivityRefresh();
         }
         else if (kind.GateCheckFinished) {
             var d = kind.GateCheckFinished;
@@ -501,6 +660,19 @@
         else if (kind.SyncFailed) {
             var d = kind.SyncFailed;
             appendSyncLog('error', 'Sync failed for ' + d.repo + ': ' + d.error);
+        }
+        // Dashboard-originated events
+        else if (kind === 'BudgetUpdated' || kind.BudgetUpdated !== undefined) {
+            updateBudgetSurgically();
+            safeRefreshSection('budget-bar', 'refreshBudget');
+        }
+        else if (kind === 'MemoryUpdated' || kind.MemoryUpdated !== undefined) {
+            safeRefreshSection('memory-section', 'refreshMemory');
+        }
+        else if (kind === 'TaskDataChanged' || kind.TaskDataChanged !== undefined) {
+            safeRefreshSection('task-table', 'refreshTasks');
+            safeRefreshSection('status-counts', 'refreshStatus');
+            debouncedActivityRefresh();
         }
     }
 
@@ -725,16 +897,12 @@
         log.scrollTop = log.scrollHeight;
     }
 
-    // ── Auto-clear action results after 5s ──────────────────────
+    // ── Add dismiss buttons to action results after swap ────────
     document.body.addEventListener('htmx:afterSwap', function(event) {
         if (event.detail.target.id === 'task-action-result') {
-            setTimeout(function() {
-                var el = document.getElementById('task-action-result');
-                if (el) el.innerHTML = '';
-            }, 5000);
-            // Also refresh the task table to reflect the change
-            htmx.trigger(document.getElementById('task-table'), 'refreshNow');
-            htmx.trigger(document.getElementById('status-counts'), 'refreshNow');
+            addDismissButton(event.detail.target);
+            safeRefreshSection('task-table', 'refreshTasks');
+            safeRefreshSection('status-counts', 'refreshStatus');
         }
     });
 

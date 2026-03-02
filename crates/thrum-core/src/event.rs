@@ -315,6 +315,15 @@ pub enum EventKind {
         path: PathBuf,
         severity: String,
     },
+    /// Task data was modified via dashboard actions (created, edited, or deleted).
+    /// Reactive dashboard clients use this to refresh the task list without polling.
+    TaskDataChanged,
+
+    /// Budget configuration was updated via dashboard.
+    BudgetUpdated,
+
+    /// Memory entries were modified via dashboard (cleared or decayed).
+    MemoryUpdated,
 }
 
 /// What kind of file system change was detected.
@@ -696,6 +705,17 @@ impl std::fmt::Display for PipelineEvent {
                 "[{ts}] PREDICTED CONFLICT ({severity}): {} between {task_a} and {task_b}",
                 path.display()
             ),
+            EventKind::TaskDataChanged => {
+                write!(f, "[{ts}] TASK: dashboard data changed")
+            }
+
+            EventKind::BudgetUpdated => {
+                write!(f, "[{ts}] BUDGET: updated via dashboard")
+            }
+
+            EventKind::MemoryUpdated => {
+                write!(f, "[{ts}] MEMORY: modified via dashboard")
+            }
         }
     }
 }
@@ -1182,6 +1202,35 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         let parsed: PipelineEvent = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed.kind, EventKind::SyncStarted { .. }));
+    }
+
+    #[test]
+    fn task_data_changed_display() {
+        let event = PipelineEvent::new(EventKind::TaskDataChanged);
+        let s = event.to_string();
+        assert!(s.contains("TASK: dashboard data changed"));
+    }
+
+    #[test]
+    fn task_data_changed_serialize_roundtrip() {
+        let event = PipelineEvent::new(EventKind::TaskDataChanged);
+        let json = serde_json::to_string(&event).unwrap();
+        let parsed: PipelineEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed.kind, EventKind::TaskDataChanged));
+    }
+
+    #[test]
+    fn budget_updated_display() {
+        let event = PipelineEvent::new(EventKind::BudgetUpdated);
+        let s = event.to_string();
+        assert!(s.contains("BUDGET: updated via dashboard"));
+    }
+
+    #[test]
+    fn memory_updated_display() {
+        let event = PipelineEvent::new(EventKind::MemoryUpdated);
+        let s = event.to_string();
+        assert!(s.contains("MEMORY: modified via dashboard"));
     }
 
     #[test]

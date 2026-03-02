@@ -626,7 +626,8 @@ header .version {
 }
 
 .action-result {
-    padding: 10px 16px;
+    position: relative;
+    padding: 10px 36px 10px 16px;
     border-radius: 6px;
     font-size: 13px;
     font-weight: 500;
@@ -658,6 +659,23 @@ header .version {
     padding: 1px 4px;
     border-radius: 3px;
     font-size: 12px;
+.action-dismiss {
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    color: inherit;
+    font-size: 18px;
+    cursor: pointer;
+    opacity: 0.6;
+    padding: 4px 8px;
+    line-height: 1;
+}
+
+.action-dismiss:hover {
+    opacity: 1;
 }
 
 @keyframes fadeIn {

@@ -5,7 +5,7 @@
 //! keeping interactivity server-driven with zero JS build step.
 
 use axum::{
-    Form, Router,
+    Form, Json, Router,
     extract::{Path, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -22,6 +22,8 @@ use thrum_core::trust::{RiskLevel, TrustAssessment};
 use thrum_db::budget_store::BudgetStore;
 use thrum_db::memory_store::MemoryStore;
 use thrum_db::task_store::TaskStore;
+
+use thrum_core::event::EventKind;
 
 use crate::ApiState;
 
@@ -89,6 +91,9 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
             get(dependencies_partial),
         )
         .route("/dashboard/a2a/send", post(a2a_send_action))
+        // JSON API endpoints for surgical DOM updates (no full HTML round-trip)
+        .route("/dashboard/api/status", get(status_json))
+        .route("/dashboard/api/budget", get(budget_json))
 }
 
 // ─── Page & Assets ──────────────────────────────────────────────────────
@@ -1305,6 +1310,7 @@ async fn approve_action(
     task.status = TaskStatus::Approved;
     task.updated_at = Utc::now();
     store.update(&task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
 
     // Return a success message (works for both dashboard row swap and review page)
     Ok(Html(format!(
@@ -1336,6 +1342,7 @@ async fn reject_action(
     };
     task.updated_at = Utc::now();
     store.update(&task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
 
     Ok(Html(format!(
         "<div class=\"action-result error\">\
@@ -1374,6 +1381,7 @@ async fn create_task_action(
     let audit = thrum_core::verification::audit_criteria(&task.acceptance_criteria);
     task.tagged_criteria = audit.tagged_criteria;
     let task = store.insert(task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
     Ok(Html(format!(
         "<div class=\"action-result success\">\
          Created TASK-{:04}: {}</div>",
@@ -1414,6 +1422,7 @@ async fn edit_task_action(
     task.tagged_criteria = audit.tagged_criteria;
     task.updated_at = Utc::now();
     store.update(&task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
     Ok(Html(format!(
         "<div class=\"action-result success\">TASK-{id:04} updated</div>"
     )))
@@ -1507,6 +1516,7 @@ async fn set_status_action(
     };
     task.updated_at = Utc::now();
     store.update(&task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
     Ok(Html(format!(
         "<div class=\"action-result success\">\
          TASK-{id:04} status set to {}</div>",
@@ -1522,6 +1532,7 @@ async fn delete_task_action(
     let store = TaskStore::new(db);
     let existed = store.delete(&TaskId(id))?;
     if existed {
+        state.event_bus.emit(EventKind::TaskDataChanged);
         Ok(Html(format!(
             "<div class=\"action-result success\">TASK-{id:04} deleted</div>"
         )))
@@ -1546,6 +1557,7 @@ async fn retry_task_action(
     task.status = TaskStatus::Pending;
     task.updated_at = Utc::now();
     store.update(&task)?;
+    state.event_bus.emit(EventKind::TaskDataChanged);
     Ok(Html(format!(
         "<div class=\"action-result success\">\
          TASK-{id:04} reset for retry (was {old_status}, retries cleared)</div>"
@@ -1599,6 +1611,8 @@ async fn bulk_approve_action(
             ". &#x26a0; {} blocked (high-risk files — review individually)",
             high_risk_blocked.join(", ")
         ));
+    if approved > 0 {
+        state.event_bus.emit(EventKind::TaskDataChanged);
     }
     Ok(Html(format!(
         "<div class=\"action-result success\">{msg}</div>"
@@ -1630,6 +1644,7 @@ async fn clear_memory_action(
     } else {
         format!("repo '{}'", escape_html(&form.repo))
     };
+    state.event_bus.emit(EventKind::MemoryUpdated);
     Ok(Html(format!(
         "<div class=\"action-result success\">\
          Cleared {count} memory entries for {scope}</div>"
@@ -1651,6 +1666,7 @@ async fn decay_memory_action(
     let half_life: f64 = form.half_life_hours.parse().unwrap_or(168.0);
     let decayed = store.decay_all(half_life)?;
     let pruned = store.prune_below(0.05)?;
+    state.event_bus.emit(EventKind::MemoryUpdated);
     Ok(Html(format!(
         "<div class=\"action-result success\">\
          Decayed {decayed} entries (half-life {half_life:.0}h), pruned {pruned} below threshold</div>"
@@ -1687,6 +1703,9 @@ async fn update_budget_action(
         changes.push(format!("reset ${old_spent:.2} spent"));
     }
     budget_store.save(&tracker)?;
+    if !changes.is_empty() {
+        state.event_bus.emit(EventKind::BudgetUpdated);
+    }
     let msg = if changes.is_empty() {
         "No changes made".to_string()
     } else {
@@ -1971,6 +1990,74 @@ async fn traceability_partial(
     }
 
     Ok(Html(html))
+}
+
+// ─── JSON API Endpoints ──────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+struct StatusJson {
+    pending: u32,
+    active: u32,
+    approval: u32,
+    merged: u32,
+    failed: u32,
+}
+
+async fn status_json(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<StatusJson>, DashboardError> {
+    let db = state.db();
+    let store = TaskStore::new(db);
+    let tasks = store.list(None, None)?;
+    let mut pending = 0u32;
+    let mut active = 0u32;
+    let mut approval = 0u32;
+    let mut merged = 0u32;
+    let mut failed = 0u32;
+    for t in &tasks {
+        match &t.status {
+            thrum_core::task::TaskStatus::Pending => pending += 1,
+            thrum_core::task::TaskStatus::Implementing { .. }
+            | thrum_core::task::TaskStatus::Claimed { .. }
+            | thrum_core::task::TaskStatus::Reviewing { .. }
+            | thrum_core::task::TaskStatus::Integrating => active += 1,
+            thrum_core::task::TaskStatus::AwaitingApproval { .. } => approval += 1,
+            thrum_core::task::TaskStatus::Merged { .. } => merged += 1,
+            thrum_core::task::TaskStatus::Approved => {}
+            _ => failed += 1,
+        }
+    }
+    Ok(Json(StatusJson {
+        pending,
+        active,
+        approval,
+        merged,
+        failed,
+    }))
+}
+
+#[derive(serde::Serialize)]
+struct BudgetJson {
+    spent: f64,
+    ceiling: f64,
+    remaining: f64,
+}
+
+async fn budget_json(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<BudgetJson>, DashboardError> {
+    let db = state.db();
+    let budget_store = BudgetStore::new(db);
+    let tracker = budget_store
+        .load()?
+        .unwrap_or_else(|| thrum_core::budget::BudgetTracker::new(1000.0));
+    let spent = tracker.total_spent();
+    let ceiling = tracker.ceiling_usd;
+    Ok(Json(BudgetJson {
+        spent,
+        ceiling,
+        remaining: ceiling - spent,
+    }))
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────

@@ -2191,6 +2191,222 @@ mod tests {
         });
 
         let app = api_router(state.clone());
+    #[test]
+    fn dashboard_has_no_polling_triggers() {
+        let html = include_str!("../assets/dashboard.html");
+        // No hx-trigger should contain "every" (polling pattern)
+        for line in html.lines() {
+            if line.contains("hx-trigger") && line.contains("every") {
+                panic!("Found polling trigger in dashboard.html: {}", line.trim());
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_uses_event_driven_triggers() {
+        let html = include_str!("../assets/dashboard.html");
+        // All sections should use custom event triggers instead of polling
+        assert!(
+            html.contains("refreshBudget"),
+            "budget section should use refreshBudget trigger"
+        );
+        assert!(
+            html.contains("refreshStatus"),
+            "status section should use refreshStatus trigger"
+        );
+        assert!(
+            html.contains("refreshTasks"),
+            "task section should use refreshTasks trigger"
+        );
+        assert!(
+            html.contains("refreshMemory"),
+            "memory section should use refreshMemory trigger"
+        );
+        assert!(
+            html.contains("refreshTraceability"),
+            "traceability section should use refreshTraceability trigger"
+        );
+        assert!(
+            html.contains("refreshActivity"),
+            "activity section should use refreshActivity trigger"
+        );
+    }
+
+    #[test]
+    fn dashboard_still_has_initial_load() {
+        let html = include_str!("../assets/dashboard.html");
+        // Every section should still load on page load
+        let load_triggers = html.matches("hx-trigger=\"load").count();
+        assert!(
+            load_triggers >= 5,
+            "expected at least 5 initial load triggers, found {load_triggers}"
+        );
+    }
+
+    #[test]
+    fn dashboard_has_form_protection() {
+        let html = include_str!("../assets/dashboard.html");
+        assert!(
+            html.contains("sectionHasActiveForm"),
+            "dashboard should have form protection function"
+        );
+        assert!(
+            html.contains("safeRefreshSection"),
+            "dashboard should have safe refresh function"
+        );
+    }
+
+    #[test]
+    fn dashboard_has_checkbox_persistence() {
+        let html = include_str!("../assets/dashboard.html");
+        assert!(
+            html.contains("saveCheckboxState"),
+            "dashboard should save checkbox state"
+        );
+        assert!(
+            html.contains("restoreCheckboxState"),
+            "dashboard should restore checkbox state"
+        );
+    }
+
+    #[test]
+    fn dashboard_action_banners_persist_until_dismissed() {
+        let html = include_str!("../assets/dashboard.html");
+        // Should have dismiss button functionality
+        assert!(
+            html.contains("addDismissButton"),
+            "dashboard should add dismiss buttons to action results"
+        );
+        assert!(
+            html.contains("action-dismiss"),
+            "dashboard should use action-dismiss class"
+        );
+        // Should NOT auto-clear action results via setTimeout
+        let show_fn_pos = html.find("function showActionResult").unwrap();
+        let show_fn_end = html[show_fn_pos..].find("\n    }").unwrap() + show_fn_pos;
+        let show_fn_body = &html[show_fn_pos..show_fn_end];
+        assert!(
+            !show_fn_body.contains("setTimeout"),
+            "showActionResult should not use setTimeout for auto-clearing"
+        );
+    }
+
+    #[test]
+    fn dashboard_handles_budget_and_memory_events() {
+        let html = include_str!("../assets/dashboard.html");
+        assert!(
+            html.contains("BudgetUpdated"),
+            "dashboard should handle BudgetUpdated events"
+        );
+        assert!(
+            html.contains("MemoryUpdated"),
+            "dashboard should handle MemoryUpdated events"
+        );
+    }
+
+    #[test]
+    fn dashboard_has_debounced_task_refresh() {
+        let html = include_str!("../assets/dashboard.html");
+        assert!(
+            html.contains("_taskRefreshTimer"),
+            "dashboard should have debounced task refresh timer"
+        );
+    }
+
+    #[test]
+    fn dashboard_refreshes_on_agent_and_gate_completion() {
+        let html = include_str!("../assets/dashboard.html");
+        // Find the AgentFinished handler block and verify it triggers section refresh
+        let af_pos = html
+            .find("kind.AgentFinished")
+            .expect("should have AgentFinished handler");
+        let af_end = af_pos + 1000.min(html.len() - af_pos);
+        let af_block = &html[af_pos..af_end];
+        assert!(
+            af_block.contains("refreshTasks") || af_block.contains("safeRefreshSection"),
+            "AgentFinished handler should trigger task refresh. Block:\n{af_block}"
+        );
+        // Find the GateFinished handler block and verify it triggers section refresh
+        let gf_pos = html
+            .find("kind.GateFinished")
+            .expect("should have GateFinished handler");
+        let gf_end = gf_pos + 1000.min(html.len() - gf_pos);
+        let gf_block = &html[gf_pos..gf_end];
+        assert!(
+            gf_block.contains("refreshTasks") || gf_block.contains("safeRefreshSection"),
+            "GateFinished handler should trigger task refresh. Block:\n{gf_block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_json_endpoint_returns_counts() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("pending").is_some());
+        assert!(json.get("active").is_some());
+        assert!(json.get("merged").is_some());
+    }
+
+    #[tokio::test]
+    async fn budget_json_endpoint_returns_data() {
+        let (state, _dir) = test_state();
+        let app = api_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dashboard/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("spent").is_some());
+        assert!(json.get("ceiling").is_some());
+        assert!(json.get("remaining").is_some());
+    }
+
+    #[tokio::test]
+    async fn task_actions_emit_state_change_events() {
+        let (state, _dir) = test_state();
+
+        let task = {
+            let db = state.db();
+            let store = thrum_db::task_store::TaskStore::new(db);
+            let task = thrum_core::task::Task::new(
+                thrum_core::task::RepoName::new("test-repo"),
+                "Test task".into(),
+                "Description".into(),
+            );
+            store.insert(task).unwrap()
+        };
+
+        let mut rx = state.event_bus.subscribe();
+
+        let app = api_router(state);
+
         let response = app
             .oneshot(
                 Request::builder()
@@ -2390,6 +2606,9 @@ mod tests {
                     .uri("/dashboard/tasks/1/spec")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!("spec_toml={}", encoded)))
+                    .uri(format!("/dashboard/tasks/{}/status", task.id.0))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("status=approved"))
                     .unwrap(),
             )
             .await
@@ -2690,5 +2909,21 @@ mod tests {
         let history = json["gate_history"].as_array().unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["checks"][0]["name"], "cargo_fmt");
+        let status = response.status();
+        assert!(
+            status.is_success(),
+            "set_status action should succeed, got {status}"
+        );
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("should receive event within timeout")
+            .expect("channel should not be closed");
+
+        match &event.kind {
+            thrum_core::event::EventKind::TaskDataChanged => {}
+            thrum_core::event::EventKind::TaskStateChange { .. } => {}
+            other => panic!("expected TaskDataChanged or TaskStateChange, got {other:?}"),
+        }
     }
 }
