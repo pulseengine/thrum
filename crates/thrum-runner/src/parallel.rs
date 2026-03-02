@@ -1792,15 +1792,15 @@ pub mod pipeline {
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         g.is_clean()
                     });
-                    let dirty = match clean_result {
-                        Ok(clean) => !clean,
+                    let (dirty, dirty_from_failsafe) = match clean_result {
+                        Ok(clean) => (!clean, false),
                         Err(e) => {
                             tracing::error!(
                                 task_id = %task.id,
                                 error = %e,
                                 "git status failed twice — assuming dirty (fail-safe)"
                             );
-                            true // fail-safe: assume dirty
+                            (true, true) // fail-safe: assume dirty
                         }
                     };
                     // Retry once after a short delay if commit check fails
@@ -1814,34 +1814,45 @@ pub mod pipeline {
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         g.has_commits_beyond_main()
                     });
-                    let commits = match commits_result {
-                        Ok(v) => v,
+                    let (commits, commits_from_failsafe) = match commits_result {
+                        Ok(v) => (v, false),
                         Err(e) => {
                             tracing::error!(
                                 task_id = %task.id,
                                 error = %e,
                                 "has_commits_beyond_main failed twice — assuming commits exist (fail-safe)"
                             );
-                            true // fail-safe: assume commits exist rather than discard work
+                            (true, true) // fail-safe: assume commits exist rather than discard work
                         }
                     };
 
-                    // Filesystem-level fallback: if git thinks no changes,
-                    // double-check by scanning for recently modified source files.
-                    // This catches cases where git index is stale or corrupted.
                     let git_says_changes = dirty || commits;
+                    let any_git_error = dirty_from_failsafe || commits_from_failsafe;
+
                     if git_says_changes {
                         true
-                    } else {
+                    } else if any_git_error {
+                        // Git operations errored — use filesystem fallback
+                        // since we can't trust the git result.
                         let fs_has_changes =
                             crate::git::has_modified_source_files(&change_check_dir);
                         if fs_has_changes {
                             tracing::warn!(
                                 task_id = %task.id,
-                                "git reports no changes but filesystem has modified source files — preserving work (fail-safe)"
+                                "git errored but filesystem has modified source files — preserving work (fail-safe)"
                             );
                         }
-                        git_says_changes || fs_has_changes
+                        fs_has_changes
+                    } else {
+                        // Both git checks succeeded and report no changes.
+                        // Trust the result — do NOT use filesystem fallback here
+                        // because worktree checkout sets all mtimes to "now",
+                        // which would always trigger a false positive.
+                        tracing::info!(
+                            task_id = %task.id,
+                            "git confirms no changes (clean worktree, 0 commits beyond main)"
+                        );
+                        false
                     }
                 }
                 Err(e) => {
