@@ -334,19 +334,85 @@ or links. You'd see the full Claude Code UI per agent.
 
 ---
 
-## Line Count Projection
+## Ultra-Thin Variant: Agent Teams
 
-| Component | Current | After |
-|-----------|---------|-------|
-| thrum-core | 13,977 | ~1,500 (task, gate, budget, event, repo config) |
-| thrum-db | 4,130 | ~1,200 (task_store, gate_store, budget_store, trace_store) |
-| thrum-runner | 11,321 | ~1,200 (claude integration, git merge, gate execution) |
-| thrum-api | 6,904 | ~1,800 (dashboard with live streaming, REST, SSE) |
-| thrum-cli | 4,008 | ~400 (run, task, status) |
-| **Total** | **40,340** | **~6,100** |
+Claude Code's agent teams (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`) combine
+tmux + worktree isolation to run multiple agents concurrently. Each teammate
+gets its own tmux pane, its own git worktree, and coordination via hooks
+(`TeammateIdle`, `TaskCompleted`).
 
-**85% reduction.** And the remaining code does only what Claude Code cannot:
-enforced gates, durable queue, multi-repo integration, human approval.
+This means Thrum's parallel dispatch engine (`parallel.rs` at ~3,935 lines)
+can be replaced by a **task feeder** that:
+1. Pops tasks from the durable queue
+2. Invokes `claude -p --output-format stream-json --worktree` per task
+3. Parses the stream for visibility
+4. Runs deterministic gates after agent completion
+5. Feeds approval results back
+
+Both Thrum and agent teams are experimental — no reason to avoid the leaner
+path. If agent teams stabilize (expected soon), Thrum can optionally delegate
+concurrency entirely. Until then, Thrum manages its own tokio-spawned agents
+using the same `claude -p` invocation.
+
+### Line Count Projection (Ultra-Thin)
+
+| Component | Current | Thin | Ultra-Thin |
+|-----------|---------|------|------------|
+| thrum-core | 13,977 | ~1,500 | ~1,200 |
+| thrum-db | 4,130 | ~1,200 | ~800 |
+| thrum-runner | 11,321 | ~1,200 | ~600 |
+| thrum-api | 6,904 | ~1,800 | ~1,200 |
+| thrum-cli | 4,008 | ~400 | ~300 |
+| **Total** | **40,340** | **~6,100** | **~4,100** |
+
+---
+
+## Execution Order
+
+The migration happens by **rewriting the core**, then **deleting** what becomes
+unreferenced. Not the reverse — removing modules first would break compilation.
+
+### Step 1: New `claude_code.rs` integration (replace backend stack)
+
+Create `crates/thrum-runner/src/claude_code.rs` — the single module that
+replaces `backend.rs`, `claude.rs`, `anthropic.rs`, `openai_compat.rs`,
+`cli_agent.rs`, `subprocess.rs`, `sandbox.rs`, `shutdown.rs`, and
+`worktree.rs`:
+
+```rust
+pub async fn spawn_agent(config: &AgentConfig) -> Result<AgentHandle>
+```
+
+This function:
+- Invokes `claude -p <prompt> --output-format stream-json`
+- Streams NDJSON events to an `mpsc::Receiver<AgentEvent>`
+- Returns `AgentResult` with `cost_usd`, `session_id`, and output
+- Flags: `--worktree`, `--permission-mode auto`, `--max-budget-usd`,
+  `--model`, `--resume`, `--agent`
+
+### Step 2: Rewrite `parallel.rs` pipeline
+
+Replace the 3,935-line pipeline with ~400 lines:
+- Dispatch loop: claim task → spawn_agent → stream events → run gates
+- No backend registry, no sandbox config, no PID tracking
+- Gate execution stays (deterministic, no AI)
+
+### Step 3: Delete unreferenced modules
+
+Once parallel.rs no longer imports them, delete:
+- Runner: anthropic, openai_compat, cli_agent, backend, sandbox, shutdown,
+  worktree, ci, coordination_hub, watcher, session_export
+- Core: a2a, safety, sphinx_needs, convergence, harness, consistency,
+  checkpoint, session_export, ci, coordination
+- API: a2a
+- DB: convergence_store, checkpoint_store, session_store, harness_store
+
+### Step 4: Simplify what remains
+
+- `event.rs`: 1,251 → ~100 lines (5 events)
+- `gate.rs`: 1,415 → ~400 lines (just run commands)
+- `dashboard.rs`: 2,620 → ~800 lines (task list, approval, live stream)
+- `main.rs`: 2,533 → ~300 lines (run, task, status)
 
 ---
 
@@ -359,7 +425,7 @@ enforced gates, durable queue, multi-repo integration, human approval.
    bugs (empty-branch false positive, stuck integrating, merge conflicts)
 3. **Free upgrades**: Every Claude Code release improves your agents —
    memory, plugins, better prompting, performance
-4. **Less maintenance**: 85% less code = 85% fewer bugs to fix
+4. **Less maintenance**: 90% less code = 90% fewer bugs to fix
 5. **Plugin ecosystem**: Use `/code-review`, `/feature-dev`, `security-guidance`
    hooks — all free
 6. **Budget accuracy**: `total_cost_usd` from stream-json is the real cost,

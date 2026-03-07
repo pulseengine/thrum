@@ -1000,7 +1000,8 @@ pub async fn run_post_merge_check(
 
 /// Pipeline functions extracted for sharing between sequential and parallel paths.
 pub mod pipeline {
-    use crate::backend::{AiBackend, AiRequest, AiResponse, BackendRegistry};
+    use crate::backend::{AiResponse, BackendRegistry};
+    #[allow(unused_imports)]
     use crate::claude::load_agent_prompt;
     use crate::event_bus::EventBus;
     use crate::git::GitRepo;
@@ -1219,7 +1220,7 @@ pub mod pipeline {
         task: &Task,
         event_bus: &EventBus,
         task_store: &TaskStore<'_>,
-        reviewer: &dyn AiBackend,
+        repo_path: &std::path::Path,
         reviewer_system: &str,
         diff_stats: &str,
         budget: &Arc<Mutex<BudgetTracker>>,
@@ -1257,14 +1258,33 @@ pub mod pipeline {
                     task_id = %task.id,
                     "retrying review with reduced scope (stats only)"
                 );
-                let reduced_request = AiRequest::new(format!(
-                    "Brief review of this change (stats only, full diff omitted due to size):\n\n\
+                let reduced_prompt = format!(
+                    "{reviewer_system}\n\n---\n\n\
+                     Brief review of this change (stats only, full diff omitted due to size):\n\n\
                      **Stats:** {diff_stats}\n\n\
                      Please review based on the change summary above."
-                ))
-                .with_system(reviewer_system.to_string());
+                );
 
-                let retry_result = reviewer.invoke(&reduced_request).await?;
+                let retry_config = crate::claude_code::AgentConfig {
+                    prompt: reduced_prompt,
+                    cwd: repo_path.to_path_buf(),
+                    max_budget_usd: review_budget_usd,
+                    model: "claude-sonnet-4-6".into(),
+                    resume_session_id: None,
+                    agent: None,
+                    worktree: false,
+                    permission_mode: "default".into(),
+                    timeout_secs: 180,
+                };
+
+                let retry_agent_id = AgentId::generate(&task.repo, &task.id);
+                let retry_result = crate::claude_code::invoke_streaming(
+                    &retry_config,
+                    event_bus,
+                    &retry_agent_id,
+                    &task.id,
+                )
+                .await?;
                 record_invocation_cost(
                     budget,
                     task.id.0,
@@ -1350,14 +1370,14 @@ pub mod pipeline {
         gate_store: &GateStore<'_>,
         repos_config: &ReposConfig,
         agents_dir: &Path,
-        registry: &BackendRegistry,
+        #[allow(unused_variables)] registry: &BackendRegistry,
         roles: Option<&thrum_core::role::RolesConfig>,
         event_bus: &EventBus,
         budget: &Arc<Mutex<BudgetTracker>>,
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
-        sandbox_profile: Option<&Path>,
+        #[allow(unused_variables)] sandbox_profile: Option<&Path>,
     ) -> Result<()> {
         let base_repo_config = repos_config
             .get(&task.repo)
@@ -1371,25 +1391,18 @@ pub mod pipeline {
         };
         let repo_config = &repo_config;
 
-        // Role-aware backend selection: resolve implementer role → backend
-        let (agent, impl_role_name, impl_budget_usd) = if let Some(roles) = roles {
+        // Implementation budget from roles config (or default)
+        let impl_budget_usd = if let Some(roles) = roles {
             let impl_role = roles.implementer();
-            let backend = registry
-                .resolve_role(&impl_role)
-                .context("no backend available for implementer role")?;
-            let budget_usd = impl_role.budget_usd.unwrap_or(6.0);
-            (backend, impl_role.backend.clone(), budget_usd)
+            impl_role.budget_usd.unwrap_or(6.0)
         } else {
-            let backend = registry.agent().context("no agent backend available")?;
-            (backend, "default-agent".to_string(), 6.0)
+            6.0
         };
 
         tracing::info!(
             role = "implementer",
-            backend = agent.name(),
-            model = agent.model(),
-            role_backend = %impl_role_name,
-            "selected backend for implementation"
+            budget_usd = impl_budget_usd,
+            "preparing implementation via claude code"
         );
 
         // --- Budget check: ensure enough remaining before starting ---
@@ -1591,23 +1604,30 @@ pub mod pipeline {
             let _ = session_store.remove(&task.id);
         }
 
-        let mut request = AiRequest::new(&prompt)
-            .with_system(system_prompt)
-            .with_cwd(repo_config.path.clone());
-        if let Some(sid) = resume_sid {
-            request = request.with_resume_session(sid);
-        }
-        if let Some(profile) = sandbox_profile {
-            request = request.with_sandbox_profile(profile.to_path_buf());
-        }
-
-        let streaming_ctx = crate::backend::StreamingContext {
-            event_bus: event_bus.clone(),
-            agent_id: AgentId::generate(&task.repo, &task.id),
-            task_id: task.id.clone(),
+        // Build the full prompt including system prompt
+        let full_prompt = if system_prompt.is_empty() {
+            prompt.clone()
+        } else {
+            format!("{system_prompt}\n\n---\n\n{prompt}")
         };
+
+        let agent_config = crate::claude_code::AgentConfig {
+            prompt: full_prompt,
+            cwd: repo_config.path.clone(),
+            max_budget_usd: impl_budget_usd,
+            model: "claude-opus-4-6".into(),
+            resume_session_id: resume_sid,
+            agent: None,
+            worktree: work_dir.is_some(),
+            permission_mode: "auto".into(),
+            timeout_secs: 1200,
+        };
+
+        let agent_id = AgentId::generate(&task.repo, &task.id);
         let invoke_start = std::time::Instant::now();
-        let result = agent.invoke_streaming(&request, &streaming_ctx).await?;
+        let result =
+            crate::claude_code::invoke_streaming(&agent_config, event_bus, &agent_id, &task.id)
+                .await?;
         let invoke_elapsed = invoke_start.elapsed();
 
         // Store the session ID for potential future retries (timeout/failure recovery).
@@ -2083,56 +2103,57 @@ pub mod pipeline {
             save_checkpoint(&checkpoint_store, event_bus, &cp);
         }
 
-        // --- Review (role-aware backend selection) ---
-        let (reviewer, review_budget_usd, review_timeout_recovery): (
-            &dyn AiBackend,
-            f64,
-            thrum_core::role::TimeoutRecoveryStrategy,
-        ) = if let Some(roles) = roles {
+        // --- Review via Claude Code ---
+        let (review_budget_usd, review_timeout_recovery) = if let Some(roles) = roles {
             let rev_role = roles.reviewer();
-            let budget_usd = rev_role.budget_usd.unwrap_or(1.0);
-            let recovery = rev_role.timeout_recovery;
-            let backend = registry
-                .resolve_role(&rev_role)
-                .or_else(|| registry.chat())
-                .or_else(|| registry.agent())
-                .context("no backend available for reviewer role")?;
-            (backend, budget_usd, recovery)
-        } else {
-            let backend = registry
-                .chat()
-                .or_else(|| registry.agent())
-                .context("no backend available for review")?;
-            // Default: skip review on timeout when no roles configured
             (
-                backend,
-                1.0,
-                thrum_core::role::TimeoutRecoveryStrategy::Skip,
+                rev_role.budget_usd.unwrap_or(1.0),
+                rev_role.timeout_recovery,
             )
+        } else {
+            (1.0, thrum_core::role::TimeoutRecoveryStrategy::Skip)
         };
 
         tracing::info!(
             role = "reviewer",
-            backend = reviewer.name(),
-            model = reviewer.model(),
+            budget_usd = review_budget_usd,
             timeout_recovery = %review_timeout_recovery,
-            "selected backend for review"
+            "preparing review via claude code"
         );
 
         let reviewer_prompt_file = agents_dir.join("reviewer.md");
-        let reviewer_system = load_agent_prompt(&reviewer_prompt_file, None)
+        let reviewer_system = crate::claude_code::load_agent_prompt(&reviewer_prompt_file, None)
             .await
             .unwrap_or_default();
 
         let diff_patch = git.diff_patch_for_branch(&branch).unwrap_or_default();
         let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
-        let review_request = AiRequest::new(format!(
-            "Review this change for correctness, proof obligations, and style:\n\n\
+        let review_prompt = format!(
+            "{reviewer_system}\n\n---\n\n\
+             Review this change for correctness, proof obligations, and style:\n\n\
              **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
-        ))
-        .with_system(reviewer_system.clone());
+        );
 
-        let review_result = reviewer.invoke(&review_request).await?;
+        let review_config = crate::claude_code::AgentConfig {
+            prompt: review_prompt,
+            cwd: repo_config.path.clone(),
+            max_budget_usd: review_budget_usd,
+            model: "claude-sonnet-4-6".into(),
+            resume_session_id: None,
+            agent: None,
+            worktree: false,
+            permission_mode: "default".into(),
+            timeout_secs: 300,
+        };
+
+        let review_agent_id = AgentId::generate(&task.repo, &task.id);
+        let review_result = crate::claude_code::invoke_streaming(
+            &review_config,
+            event_bus,
+            &review_agent_id,
+            &task.id,
+        )
+        .await?;
 
         // Record review cost
         record_invocation_cost(
@@ -2150,7 +2171,7 @@ pub mod pipeline {
                 &task,
                 event_bus,
                 task_store,
-                reviewer,
+                &repo_config.path,
                 &reviewer_system,
                 &diff_stats,
                 budget,
@@ -2168,7 +2189,7 @@ pub mod pipeline {
             task_store.db(),
             &task,
             TraceArtifact::Review {
-                reviewer: reviewer.name().to_string(),
+                reviewer: "claude-code".to_string(),
                 approved: true, // passed Gate 1 review
                 comments: review_content.clone(),
             },
@@ -2830,7 +2851,7 @@ pub mod pipeline {
         gate_store: &GateStore<'_>,
         repos_config: &ReposConfig,
         agents_dir: &Path,
-        registry: &BackendRegistry,
+        #[allow(unused_variables)] registry: &BackendRegistry,
         roles: Option<&thrum_core::role::RolesConfig>,
         event_bus: &EventBus,
         budget: &Arc<Mutex<BudgetTracker>>,
@@ -2938,47 +2959,51 @@ pub mod pipeline {
             );
             checkpoint.reviewer_output.clone().unwrap_or_default()
         } else {
-            // Run review
-            let (reviewer, review_budget_usd, review_timeout_recovery): (
-                &dyn AiBackend,
-                f64,
-                thrum_core::role::TimeoutRecoveryStrategy,
-            ) = if let Some(roles) = roles {
+            // Run review via Claude Code
+            let (review_budget_usd, review_timeout_recovery) = if let Some(roles) = roles {
                 let rev_role = roles.reviewer();
-                let budget_usd = rev_role.budget_usd.unwrap_or(1.0);
-                let recovery = rev_role.timeout_recovery;
-                let backend = registry
-                    .resolve_role(&rev_role)
-                    .or_else(|| registry.chat())
-                    .or_else(|| registry.agent())
-                    .context("no backend available for reviewer role")?;
-                (backend, budget_usd, recovery)
-            } else {
-                let backend = registry
-                    .chat()
-                    .or_else(|| registry.agent())
-                    .context("no backend available for review")?;
                 (
-                    backend,
-                    1.0,
-                    thrum_core::role::TimeoutRecoveryStrategy::Skip,
+                    rev_role.budget_usd.unwrap_or(1.0),
+                    rev_role.timeout_recovery,
                 )
+            } else {
+                (1.0, thrum_core::role::TimeoutRecoveryStrategy::Skip)
             };
 
             let reviewer_prompt_file = agents_dir.join("reviewer.md");
-            let reviewer_system = load_agent_prompt(&reviewer_prompt_file, None)
-                .await
-                .unwrap_or_default();
+            let reviewer_system =
+                crate::claude_code::load_agent_prompt(&reviewer_prompt_file, None)
+                    .await
+                    .unwrap_or_default();
 
             let diff_patch = git.diff_patch_for_branch(&branch).unwrap_or_default();
             let diff_stats = git.diff_summary_for_branch(&branch).unwrap_or_default();
-            let review_request = AiRequest::new(format!(
-                "Review this change for correctness, proof obligations, and style:\n\n\
+            let review_prompt = format!(
+                "{reviewer_system}\n\n---\n\n\
+                 Review this change for correctness, proof obligations, and style:\n\n\
                  **Stats:** {diff_stats}\n\n```diff\n{diff_patch}\n```"
-            ))
-            .with_system(reviewer_system.clone());
+            );
 
-            let review_result = reviewer.invoke(&review_request).await?;
+            let review_config = crate::claude_code::AgentConfig {
+                prompt: review_prompt,
+                cwd: repo_config.path.clone(),
+                max_budget_usd: review_budget_usd,
+                model: "claude-sonnet-4-6".into(),
+                resume_session_id: None,
+                agent: None,
+                worktree: false,
+                permission_mode: "default".into(),
+                timeout_secs: 300,
+            };
+
+            let review_agent_id = AgentId::generate(&task.repo, &task.id);
+            let review_result = crate::claude_code::invoke_streaming(
+                &review_config,
+                event_bus,
+                &review_agent_id,
+                &task.id,
+            )
+            .await?;
             record_invocation_cost(
                 budget,
                 task.id.0,
@@ -2994,7 +3019,7 @@ pub mod pipeline {
                     &task,
                     event_bus,
                     task_store,
-                    reviewer,
+                    &repo_config.path,
                     &reviewer_system,
                     &diff_stats,
                     budget,

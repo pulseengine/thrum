@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod backend;
 pub mod ci;
 pub mod claude;
+pub mod claude_code;
 pub mod cli_agent;
 pub mod coordination_hub;
 pub mod event_bus;
