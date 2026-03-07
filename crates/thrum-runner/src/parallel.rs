@@ -815,7 +815,6 @@ async fn run_agent_task(
                 ctx.subsample.as_ref(),
                 task,
                 work_dir.as_deref(),
-                sandbox_profile.as_deref(),
             )
             .await
         }
@@ -843,7 +842,6 @@ async fn run_agent_task(
                 ctx.subsample.as_ref(),
                 task,
                 work_dir.as_deref(),
-                sandbox_profile.as_deref(),
             )
             .await
         }
@@ -1368,7 +1366,6 @@ pub mod pipeline {
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
-        #[allow(unused_variables)] sandbox_profile: Option<&Path>,
     ) -> Result<()> {
         let base_repo_config = repos_config
             .get(&task.repo)
@@ -2650,7 +2647,6 @@ pub mod pipeline {
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
-        sandbox_profile: Option<&Path>,
     ) -> Result<()> {
         use thrum_core::convergence::RetryStrategy;
 
@@ -2822,7 +2818,6 @@ pub mod pipeline {
             subsample,
             task,
             work_dir,
-            sandbox_profile,
         )
         .await
     }
