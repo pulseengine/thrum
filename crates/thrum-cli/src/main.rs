@@ -20,8 +20,6 @@ use thrum_db::gate_store::GateStore;
 use thrum_db::meta_store::MetaStore;
 use thrum_db::task_store::TaskStore;
 use thrum_db::trace_store::TraceStore;
-use thrum_runner::backend::{AiRequest, BackendRegistry};
-use thrum_runner::claude::{ClaudeCliBackend, load_agent_prompt};
 use thrum_runner::parallel::{EngineConfig, PipelineContext};
 use tokio_util::sync::CancellationToken;
 
@@ -461,8 +459,6 @@ async fn main() -> Result<()> {
             let db = open_db()?;
             let repos_config = ReposConfig::load(&cli.config)?;
             let pipeline = PipelineConfig::load(&cli.pipeline)?;
-            let registry = build_registry(&pipeline, None)?;
-
             let roles_config = if pipeline.roles.is_empty() {
                 thrum_core::role::RolesConfig::default()
             } else {
@@ -495,7 +491,6 @@ async fn main() -> Result<()> {
                 db: shared_db,
                 repos_config: Arc::new(repos_config),
                 agents_dir: cli.agents_dir.clone(),
-                registry: Arc::new(registry),
                 session_budget_usd: None,
                 budget,
                 roles: Some(Arc::new(roles_config)),
@@ -664,47 +659,6 @@ impl PipelineConfig {
 
 // ─── Autonomous Loop ─────────────────────────────────────────────────────
 
-/// Build a backend registry from pipeline config.
-///
-/// If `[[backends]]` are configured, uses config-driven registration.
-/// Otherwise falls back to hardcoded defaults (Claude CLI + Anthropic API).
-fn build_registry(
-    pipeline: &PipelineConfig,
-    process_tracker: Option<thrum_runner::shutdown::ProcessTracker>,
-) -> Result<BackendRegistry> {
-    let default_cwd = std::env::current_dir()?;
-
-    let registry = if !pipeline.backends.is_empty() {
-        // Config-driven: any coding agent can be plugged in via pipeline.toml
-        thrum_runner::backend::build_registry_from_config_tracked(
-            &pipeline.backends,
-            &default_cwd,
-            process_tracker,
-        )?
-    } else {
-        // Fallback: hardcoded Claude + Anthropic API (backward compatible)
-        let mut registry = BackendRegistry::new();
-        let mut claude = ClaudeCliBackend::new(default_cwd);
-        if let Some(tracker) = process_tracker {
-            claude.process_tracker = Some(tracker);
-        }
-        registry.register(Box::new(claude));
-        if let Ok(backend) =
-            thrum_runner::anthropic::AnthropicApiBackend::from_env("claude-sonnet-4-5-20250929")
-        {
-            registry.register(Box::new(backend));
-        }
-        registry
-    };
-
-    tracing::info!(
-        backends = ?registry.list().iter().map(|(n, c, m)| format!("{n} ({c:?}, {m})")).collect::<Vec<_>>(),
-        "initialized backend registry"
-    );
-
-    Ok(registry)
-}
-
 /// Check all managed repos for advancement beyond what Thrum last saw.
 ///
 /// Also checks if the Thrum binary itself has been upgraded since the last
@@ -826,7 +780,6 @@ async fn cmd_run_parallel(
 
     // Create the process tracker for graceful shutdown of agent subprocesses.
     let process_tracker = thrum_runner::shutdown::ProcessTracker::new();
-    let registry = build_registry(&pipeline, Some(process_tracker.clone()))?;
     let shared_db = Arc::new(thrum_db::open_db(db_path)?);
 
     // Check if any repos have advanced since last Thrum run
@@ -927,7 +880,6 @@ async fn cmd_run_parallel(
         db: shared_db.clone(),
         repos_config: Arc::new(repos_config),
         agents_dir: agents_dir.to_path_buf(),
-        registry: Arc::new(registry),
         session_budget_usd: None,
         budget: budget.clone(),
         roles: Some(Arc::new(roles_config)),
@@ -998,7 +950,6 @@ async fn cmd_run(
     check_repos_advanced(db, repos_config);
 
     let pipeline = PipelineConfig::load(pipeline_config)?;
-    let registry = build_registry(&pipeline, None)?;
     let integration_steps = pipeline
         .gates
         .integration
@@ -1045,7 +996,6 @@ async fn cmd_run(
                 &gate_store,
                 repos_config,
                 agents_dir,
-                &registry,
                 &event_bus,
                 &budget,
                 subsample.as_ref(),
@@ -1113,9 +1063,7 @@ async fn cmd_run(
                     &event_bus,
                     &repo_path,
                     agents_dir,
-                    &registry,
                     None,
-                    &std::path::PathBuf::from("worktrees"),
                     ci_task,
                 )
                 .await;
@@ -1170,7 +1118,6 @@ async fn cmd_run(
                         &gate_store,
                         repos_config,
                         agents_dir,
-                        &registry,
                         None,
                         &event_bus,
                         &budget,
@@ -1206,14 +1153,9 @@ async fn cmd_run(
             None => {
                 // Phase D: No pending tasks — invoke planner if queue empty
                 tracing::info!("no pending tasks, invoking planner");
-                let planned = invoke_planner(
-                    &task_store,
-                    repos_config,
-                    agents_dir,
-                    &registry,
-                    repo_filter.as_ref(),
-                )
-                .await;
+                let planned =
+                    invoke_planner(&task_store, repos_config, agents_dir, repo_filter.as_ref())
+                        .await;
                 match planned {
                     Ok(count) if count > 0 => {
                         tracing::info!(count, "planner created new tasks");
@@ -1238,7 +1180,6 @@ async fn cmd_run(
             &gate_store,
             repos_config,
             agents_dir,
-            &registry,
             None,
             &event_bus,
             &budget,
@@ -1283,16 +1224,10 @@ async fn invoke_planner(
     task_store: &TaskStore<'_>,
     repos_config: &ReposConfig,
     agents_dir: &Path,
-    registry: &BackendRegistry,
     repo_filter: Option<&RepoName>,
 ) -> Result<usize> {
-    let planner = registry
-        .chat()
-        .or_else(|| registry.agent())
-        .context("no backend available for planning")?;
-
     let planner_prompt_file = agents_dir.join("planner.md");
-    let system_prompt = load_agent_prompt(&planner_prompt_file, None)
+    let system_prompt = thrum_runner::claude_code::load_agent_prompt(&planner_prompt_file, None)
         .await
         .unwrap_or_default();
 
@@ -1336,8 +1271,27 @@ async fn invoke_planner(
 
     context.push_str("\nGenerate a JSON array of tasks. Respond with ONLY the JSON array.\n");
 
-    let request = AiRequest::new(&context).with_system(system_prompt);
-    let result = planner.invoke(&request).await?;
+    let full_prompt = format!("{system_prompt}\n\n{context}");
+    let cwd = std::env::current_dir()?;
+    let event_bus = thrum_runner::event_bus::EventBus::new();
+
+    let agent_config = thrum_runner::claude_code::AgentConfig {
+        prompt: full_prompt,
+        cwd,
+        max_budget_usd: 1.0,
+        model: "claude-opus-4-6".into(),
+        resume_session_id: None,
+        agent: None,
+        worktree: false,
+        permission_mode: "auto".into(),
+        timeout_secs: 300,
+    };
+
+    let agent_id = thrum_core::agent::AgentId("planner".into());
+    let task_id = thrum_core::task::TaskId(0);
+    let result =
+        thrum_runner::claude_code::invoke_streaming(&agent_config, &event_bus, &agent_id, &task_id)
+            .await?;
 
     // Parse JSON array of tasks from planner output
     let tasks: Vec<PlannerTask> = match serde_json::from_str(&result.content) {

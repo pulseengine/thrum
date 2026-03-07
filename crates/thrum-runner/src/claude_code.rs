@@ -15,6 +15,26 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+/// Result from an AI backend invocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiResponse {
+    /// The text output from the AI.
+    pub content: String,
+    /// Model used (e.g., "claude-opus-4-6", "devstral-small-2505").
+    pub model: String,
+    /// Input tokens consumed.
+    pub input_tokens: Option<u64>,
+    /// Output tokens produced.
+    pub output_tokens: Option<u64>,
+    /// Whether the invocation timed out.
+    pub timed_out: bool,
+    /// Exit code (for CLI-based backends).
+    pub exit_code: Option<i32>,
+    /// Session ID from the backend, used for session continuation on retries.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
 /// Configuration for spawning a Claude Code agent.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -374,7 +394,7 @@ pub async fn invoke_streaming(
     event_bus: &crate::event_bus::EventBus,
     agent_id: &thrum_core::agent::AgentId,
     task_id: &thrum_core::task::TaskId,
-) -> Result<crate::backend::AiResponse> {
+) -> Result<AiResponse> {
     let handle = spawn_agent(config).await?;
     let mut events = handle.events;
     let join = handle.join;
@@ -427,7 +447,7 @@ pub async fn invoke_streaming(
     let result = join.await.context("agent task panicked")??;
     let _ = forwarder.await;
 
-    Ok(crate::backend::AiResponse {
+    Ok(AiResponse {
         content: result.output,
         model: "claude-opus-4-6".into(),
         input_tokens: None,

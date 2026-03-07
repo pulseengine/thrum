@@ -6,7 +6,6 @@
 //! - Atomic task claiming via redb single-writer transactions
 //! - Graceful shutdown via CancellationToken
 
-use crate::backend::BackendRegistry;
 use crate::coordination_hub::CoordinationHub;
 use crate::event_bus::EventBus;
 use anyhow::{Context, Result};
@@ -56,7 +55,6 @@ pub struct PipelineContext {
     pub db: Arc<redb::Database>,
     pub repos_config: Arc<ReposConfig>,
     pub agents_dir: PathBuf,
-    pub registry: Arc<BackendRegistry>,
     pub session_budget_usd: Option<f64>,
     /// Shared budget tracker for global spending enforcement.
     /// Protected by a mutex for thread-safe concurrent access.
@@ -434,7 +432,7 @@ async fn dispatch_ci_tasks(
         let repo_path = repo_config.path.clone();
         let agents_dir = ctx.agents_dir.clone();
         let roles = ctx.roles.clone();
-        let worktrees_dir = ctx.worktrees_dir.clone();
+        let _worktrees_dir = ctx.worktrees_dir.clone();
         let ctx_clone = Arc::clone(ctx);
 
         let session = thrum_core::agent::AgentSession::new(
@@ -457,9 +455,7 @@ async fn dispatch_ci_tasks(
                 &ctx_clone.event_bus,
                 &repo_path,
                 &agents_dir,
-                &ctx_clone.registry,
                 roles.as_deref(),
-                &worktrees_dir,
                 task,
             )
             .await;
@@ -814,7 +810,6 @@ async fn run_agent_task(
                 &gate_store,
                 &ctx.repos_config,
                 &ctx.agents_dir,
-                &ctx.registry,
                 &ctx.event_bus,
                 &ctx.budget,
                 ctx.subsample.as_ref(),
@@ -842,7 +837,6 @@ async fn run_agent_task(
                 &gate_store,
                 &ctx.repos_config,
                 &ctx.agents_dir,
-                &ctx.registry,
                 roles_ref,
                 &ctx.event_bus,
                 &ctx.budget,
@@ -1000,9 +994,7 @@ pub async fn run_post_merge_check(
 
 /// Pipeline functions extracted for sharing between sequential and parallel paths.
 pub mod pipeline {
-    use crate::backend::{AiResponse, BackendRegistry};
-    #[allow(unused_imports)]
-    use crate::claude::load_agent_prompt;
+    use crate::claude_code::AiResponse;
     use crate::event_bus::EventBus;
     use crate::git::GitRepo;
     use anyhow::{Context, Result};
@@ -1370,7 +1362,6 @@ pub mod pipeline {
         gate_store: &GateStore<'_>,
         repos_config: &ReposConfig,
         agents_dir: &Path,
-        #[allow(unused_variables)] registry: &BackendRegistry,
         roles: Option<&thrum_core::role::RolesConfig>,
         event_bus: &EventBus,
         budget: &Arc<Mutex<BudgetTracker>>,
@@ -1522,9 +1513,10 @@ pub mod pipeline {
         }
 
         let agent_file = agents_dir.join(format!("implementer_{}.md", task.repo));
-        let system_prompt = load_agent_prompt(&agent_file, repo_config.claude_md.as_deref())
-            .await
-            .unwrap_or_default();
+        let system_prompt =
+            crate::claude_code::load_agent_prompt(&agent_file, repo_config.claude_md.as_deref())
+                .await
+                .unwrap_or_default();
 
         // Inject relevant memories as context.
         // Touch accessed entries so frequently-used memories maintain higher
@@ -2653,7 +2645,6 @@ pub mod pipeline {
         gate_store: &GateStore<'_>,
         repos_config: &ReposConfig,
         agents_dir: &Path,
-        registry: &BackendRegistry,
         event_bus: &EventBus,
         budget: &Arc<Mutex<BudgetTracker>>,
         subsample: Option<&SubsampleConfig>,
@@ -2825,7 +2816,6 @@ pub mod pipeline {
             gate_store,
             repos_config,
             agents_dir,
-            registry,
             None,
             event_bus,
             budget,
@@ -2851,7 +2841,6 @@ pub mod pipeline {
         gate_store: &GateStore<'_>,
         repos_config: &ReposConfig,
         agents_dir: &Path,
-        #[allow(unused_variables)] registry: &BackendRegistry,
         roles: Option<&thrum_core::role::RolesConfig>,
         event_bus: &EventBus,
         budget: &Arc<Mutex<BudgetTracker>>,
