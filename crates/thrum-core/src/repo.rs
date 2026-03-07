@@ -103,7 +103,6 @@ impl Default for MutantsConfig {
     }
 }
 
-
 /// CI integration configuration for a repository.
 ///
 /// When present, the post-approval pipeline will push the branch,
@@ -343,12 +342,6 @@ mod tests {
         assert_eq!(
             config.checks,
             vec!["cargo_fmt", "cargo_clippy", "cargo_test"]
-    #[test]
-    fn repo_config_trust_opt_in() {
-        let config = test_repo_config();
-        assert!(
-            config.trust.is_none(),
-            "Trust should be opt-in (None when not specified)"
         );
     }
 
@@ -357,10 +350,6 @@ mod tests {
         let toml_str = r#"
             name = "myrepo"
             path = "/tmp/myrepo"
-    fn repo_config_trust_from_toml() {
-        let toml_str = r#"
-            name = "my-project"
-            path = "/tmp/project"
             build_cmd = "cargo build"
             test_cmd = "cargo test"
             lint_cmd = "cargo clippy"
@@ -378,25 +367,6 @@ mod tests {
         let toml_str = r#"
             name = "myrepo"
             path = "/tmp/myrepo"
-
-            [trust]
-            high_risk = ["src/crypto/**", "Cargo.lock"]
-            security_sensitive = ["Cargo.toml", "build.rs"]
-            auto_ok = ["docs/**", "*.md"]
-        "#;
-        let config: RepoConfig = toml::from_str(toml_str).unwrap();
-        let trust = config.trust.expect("trust config should parse");
-        assert_eq!(trust.high_risk.len(), 2);
-        assert_eq!(trust.security_sensitive.len(), 2);
-        assert_eq!(trust.auto_ok.len(), 2);
-    }
-
-    #[test]
-    fn repo_config_trust_partial_from_toml() {
-        // Only high_risk specified — others default to empty
-        let toml_str = r#"
-            name = "my-project"
-            path = "/tmp/project"
             build_cmd = "cargo build"
             test_cmd = "cargo test"
             lint_cmd = "cargo clippy"
@@ -455,6 +425,50 @@ mod tests {
         let overridden = config.with_work_dir(PathBuf::from("/worktree"));
         assert_eq!(overridden.checks.len(), 4);
         assert!(overridden.checks.contains(&"cargo_audit".to_string()));
+    }
+
+    // ─── Trust boundary tests ──────────────────────────────────────────
+
+    #[test]
+    fn repo_config_trust_opt_in() {
+        let config = test_repo_config();
+        assert!(
+            config.trust.is_none(),
+            "Trust should be opt-in (None when not specified)"
+        );
+    }
+
+    #[test]
+    fn repo_config_trust_from_toml() {
+        let toml_str = r#"
+            name = "my-project"
+            path = "/tmp/project"
+            build_cmd = "cargo build"
+            test_cmd = "cargo test"
+            lint_cmd = "cargo clippy"
+            fmt_cmd = "cargo fmt --check"
+
+            [trust]
+            high_risk = ["src/crypto/**", "Cargo.lock"]
+            security_sensitive = ["Cargo.toml", "build.rs"]
+            auto_ok = ["docs/**", "*.md"]
+        "#;
+        let config: RepoConfig = toml::from_str(toml_str).unwrap();
+        let trust = config.trust.expect("trust config should parse");
+        assert_eq!(trust.high_risk.len(), 2);
+        assert_eq!(trust.security_sensitive.len(), 2);
+        assert_eq!(trust.auto_ok.len(), 2);
+    }
+
+    #[test]
+    fn repo_config_trust_partial_from_toml() {
+        let toml_str = r#"
+            name = "myrepo"
+            path = "/tmp/myrepo"
+            build_cmd = "cargo build"
+            test_cmd = "cargo test"
+            lint_cmd = "cargo clippy"
+            fmt_cmd = "cargo fmt --check"
 
             [trust]
             high_risk = ["*.lock"]

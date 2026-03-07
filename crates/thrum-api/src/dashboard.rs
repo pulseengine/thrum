@@ -1611,6 +1611,7 @@ async fn bulk_approve_action(
             ". &#x26a0; {} blocked (high-risk files — review individually)",
             high_risk_blocked.join(", ")
         ));
+    }
     if approved > 0 {
         state.event_bus.emit(EventKind::TaskDataChanged);
     }
@@ -2293,12 +2294,16 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
             dep_ids.join(", "),
             task.depends_on.len()
         )
+    } else {
+        String::new()
+    };
+
     // Trust badge for tasks with trust assessment
     let trust_badge = if let TaskStatus::AwaitingApproval { ref summary } = task.status {
         if let Some(ref ta) = summary.trust_assessment {
             let cls = risk_css_class(ta.overall_risk);
             format!(
-                "<span class=\"badge-trust {cls}\">{}</span>",
+                " <span class=\"badge-trust {cls}\">{}</span>",
                 ta.overall_risk
             )
         } else {
@@ -2319,14 +2324,12 @@ fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
     };
 
     let badge_tip = escape_html(&status_tooltip_string(&task.status));
-    let badge_tip = status_tooltip(&task.status);
     let _ = write!(
         buf,
         "<tr id=\"task-row-{id}\" class=\"task-row\">\
          <td class=\"task-id\">TASK-{id:04}</td>\
          <td>{repo}</td>\
-         <td>{title}{dep_info}{batch_info}</td>\
-         <td>{title}{trust_badge}</td>\
+         <td>{title}{dep_info}{batch_info}{trust_badge}</td>\
          <td><span class=\"badge badge-{label}\" title=\"{badge_tip}\">{label}</span></td>\
          <td><div class=\"timeline\">{timeline}</div></td>\
          <td><span class=\"{retry_class}\" title=\"{retries} of {max_retries} retries used\">\

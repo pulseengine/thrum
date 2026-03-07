@@ -3499,6 +3499,11 @@ pub mod pipeline {
                 "r3={r3} should be approx r4={r4} (clamped at 3)"
             );
         }
+    }
+
+    #[cfg(test)]
+    mod spec_tests {
+        use super::build_implementation_prompt;
 
         /// Planner produces a Spec stored in task metadata.
         #[test]
@@ -3877,6 +3882,9 @@ pub mod pipeline {
                 claude_md: None,
                 safety_target: None,
                 ci: None,
+                checks: thrum_core::repo::default_checks(),
+                mutants: None,
+                trust: None,
             };
 
             let checks = run_spec_proof_checks(&spec, &repo).unwrap();

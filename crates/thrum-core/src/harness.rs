@@ -702,6 +702,8 @@ mod tests {
                 "error".into()
             },
             exit_code: if passed { 0 } else { 1 },
+            duration_secs: 0.0,
+            findings: Vec::new(),
         }
     }
 

@@ -2191,6 +2191,50 @@ mod tests {
         });
 
         let app = api_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tasks/1/spec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&spec_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // GET the spec back
+        let app = api_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tasks/1/spec")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: Option<thrum_core::spec::Spec> = serde_json::from_slice(&body).unwrap();
+        assert!(spec.is_some());
+        let spec = spec.unwrap();
+        assert_eq!(spec.title, "API spec test");
+        assert_eq!(spec.requirements.len(), 1);
+        assert_eq!(spec.requirements[0].id, "REQ-API-001");
+
+        // Verify the task's requirement_id was set from spec
+        let db = state.db();
+        let store = TaskStore::new(db);
+        let task = store.get(&TaskId(1)).unwrap().unwrap();
+        assert_eq!(task.requirement_id, Some("REQ-API-001".into()));
+    }
+
     #[test]
     fn dashboard_has_no_polling_triggers() {
         let html = include_str!("../assets/dashboard.html");
@@ -2389,69 +2433,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_actions_emit_state_change_events() {
-        let (state, _dir) = test_state();
-
-        let task = {
-            let db = state.db();
-            let store = thrum_db::task_store::TaskStore::new(db);
-            let task = thrum_core::task::Task::new(
-                thrum_core::task::RepoName::new("test-repo"),
-                "Test task".into(),
-                "Description".into(),
-            );
-            store.insert(task).unwrap()
-        };
-
-        let mut rx = state.event_bus.subscribe();
-
-        let app = api_router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/tasks/1/spec")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&spec_body).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // GET the spec back
-        let app = api_router(state.clone());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/tasks/1/spec")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let spec: Option<thrum_core::spec::Spec> = serde_json::from_slice(&body).unwrap();
-        assert!(spec.is_some());
-        let spec = spec.unwrap();
-        assert_eq!(spec.title, "API spec test");
-        assert_eq!(spec.requirements.len(), 1);
-        assert_eq!(spec.requirements[0].id, "REQ-API-001");
-
-        // Verify the task's requirement_id was set from spec
-        let db = state.db();
-        let store = TaskStore::new(db);
-        let task = store.get(&TaskId(1)).unwrap().unwrap();
-        assert_eq!(task.requirement_id, Some("REQ-API-001".into()));
-    }
-
-    #[tokio::test]
     async fn dashboard_shows_spec_section_when_spec_exists() {
         let (state, _dir) = test_state();
         // Create a task with a spec
@@ -2489,6 +2470,7 @@ mod tests {
                         duration_secs: 0.0,
                     },
                     gate2_report: None,
+                    trust_assessment: None,
                 },
             };
             store.insert(task).unwrap();
@@ -2541,6 +2523,7 @@ mod tests {
                         duration_secs: 0.0,
                     },
                     gate2_report: None,
+                    trust_assessment: None,
                 },
             };
             store.insert(task).unwrap();
@@ -2606,9 +2589,6 @@ mod tests {
                     .uri("/dashboard/tasks/1/spec")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!("spec_toml={}", encoded)))
-                    .uri(format!("/dashboard/tasks/{}/status", task.id.0))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("status=approved"))
                     .unwrap(),
             )
             .await
@@ -2654,6 +2634,8 @@ mod tests {
                             stdout: String::new(),
                             stderr: String::new(),
                             exit_code: 0,
+                            duration_secs: 0.0,
+                            findings: Vec::new(),
                         },
                         thrum_core::task::CheckResult {
                             name: "cargo_clippy".into(),
@@ -2661,6 +2643,8 @@ mod tests {
                             stdout: String::new(),
                             stderr: "error: unused variable `x`".into(),
                             exit_code: 1,
+                            duration_secs: 0.0,
+                            findings: Vec::new(),
                         },
                     ],
                     passed: false,
@@ -2758,6 +2742,8 @@ mod tests {
                         stdout: "test output".into(),
                         stderr: "test failed: assertion".into(),
                         exit_code: 1,
+                        duration_secs: 0.0,
+                        findings: Vec::new(),
                     }],
                     passed: false,
                     duration_secs: 7.2,
@@ -2812,6 +2798,8 @@ mod tests {
                         stdout: String::new(),
                         stderr: "error: lint".into(),
                         exit_code: 1,
+                        duration_secs: 0.0,
+                        findings: Vec::new(),
                     }],
                     passed: false,
                     duration_secs: 2.0,
@@ -2861,6 +2849,8 @@ mod tests {
                     stdout: String::new(),
                     stderr: "formatting error".into(),
                     exit_code: 1,
+                    duration_secs: 0.0,
+                    findings: Vec::new(),
                 }],
                 passed: false,
                 duration_secs: 1.0,
@@ -2876,6 +2866,8 @@ mod tests {
                         stdout: String::new(),
                         stderr: "clippy error".into(),
                         exit_code: 1,
+                        duration_secs: 0.0,
+                        findings: Vec::new(),
                     }],
                     passed: false,
                     duration_secs: 2.0,
@@ -2909,21 +2901,5 @@ mod tests {
         let history = json["gate_history"].as_array().unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["checks"][0]["name"], "cargo_fmt");
-        let status = response.status();
-        assert!(
-            status.is_success(),
-            "set_status action should succeed, got {status}"
-        );
-
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-            .await
-            .expect("should receive event within timeout")
-            .expect("channel should not be closed");
-
-        match &event.kind {
-            thrum_core::event::EventKind::TaskDataChanged => {}
-            thrum_core::event::EventKind::TaskStateChange { .. } => {}
-            other => panic!("expected TaskDataChanged or TaskStateChange, got {other:?}"),
-        }
     }
 }

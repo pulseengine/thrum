@@ -304,6 +304,8 @@ mod tests {
                 stdout: String::new(),
                 stderr: "test failed".into(),
                 exit_code: 1,
+                duration_secs: 0.0,
+                findings: Vec::new(),
             }],
             passed: false,
             duration_secs: 1.0,

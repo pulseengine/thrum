@@ -121,21 +121,6 @@ pub fn fetch_remote_main(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Build a `Command` for git that strips enclosing git context variables.
-///
-/// When thrum itself runs inside a worktree, environment variables like
-/// `GIT_DIR`, `GIT_INDEX_FILE`, and `GIT_WORK_TREE` leak into subprocess
-/// invocations, causing them to operate on the wrong repository.  This
-/// helper removes those variables so every git call targets `repo_path`.
-fn clean_git(repo_path: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo_path)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_WORK_TREE");
-    cmd
-}
-
 /// Detect the default branch name (main or master).
 fn detect_default_branch(repo_path: &Path) -> Result<String> {
     let output = git_cmd(repo_path)

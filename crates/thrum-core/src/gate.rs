@@ -786,6 +786,8 @@ pub fn run_spec_compliance_check(
             stdout: "All spec compliance checks passed".into(),
             stderr: String::new(),
             exit_code: 0,
+            duration_secs: 0.0,
+            findings: Vec::new(),
         };
     }
 
@@ -804,6 +806,8 @@ pub fn run_spec_compliance_check(
         stdout,
         stderr: String::new(),
         exit_code: if has_errors { 1 } else { 0 },
+        duration_secs: 0.0,
+        findings: Vec::new(),
     }
 }
 
@@ -842,6 +846,8 @@ pub fn run_spec_proof_checks(
                     },
                     stderr: String::new(),
                     exit_code: if exists { 0 } else { 1 },
+                    duration_secs: 0.0,
+                    findings: Vec::new(),
                 });
             }
         } else if prover_lower.contains("rocq") || prover_lower.contains("coq") {
@@ -862,6 +868,8 @@ pub fn run_spec_proof_checks(
                     },
                     stderr: String::new(),
                     exit_code: if exists { 0 } else { 1 },
+                    duration_secs: 0.0,
+                    findings: Vec::new(),
                 });
             }
         } else {
@@ -879,8 +887,16 @@ pub fn run_spec_proof_checks(
                     ),
                     stderr: String::new(),
                     exit_code: if exists { 0 } else { 1 },
+                    duration_secs: 0.0,
+                    findings: Vec::new(),
                 });
             }
+        }
+    }
+
+    Ok(checks)
+}
+
 /// Run security-focused checks for repos with security-sensitive changes.
 ///
 /// Attempts `cargo audit` and `cargo deny check` if available. Missing tools
@@ -899,6 +915,8 @@ pub fn run_security_checks(repo: &RepoConfig) -> anyhow::Result<Vec<CheckResult>
                 stdout: "cargo-audit not installed (advisory only)".into(),
                 stderr: String::new(),
                 exit_code: 0,
+                duration_secs: 0.0,
+                findings: Vec::new(),
             });
         }
     }
@@ -914,6 +932,8 @@ pub fn run_security_checks(repo: &RepoConfig) -> anyhow::Result<Vec<CheckResult>
                 stdout: "cargo-deny not installed (advisory only)".into(),
                 stderr: String::new(),
                 exit_code: 0,
+                duration_secs: 0.0,
+                findings: Vec::new(),
             });
         }
     }
@@ -978,6 +998,7 @@ mod tests {
             ci: None,
             checks: default_checks(),
             mutants: None,
+            trust: None,
         }
     }
 
@@ -1109,6 +1130,9 @@ mod tests {
             claude_md: None,
             safety_target: None,
             ci: None,
+            checks: default_checks(),
+            mutants: None,
+            trust: None,
         };
         let checks = run_spec_proof_checks(&spec, &repo).unwrap();
         assert!(checks.is_empty());
