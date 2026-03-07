@@ -14,18 +14,13 @@ use std::fmt;
 /// In `Strict` mode, any untagged or vague criterion causes the audit to fail.
 /// In `Lenient` mode, untagged criteria are auto-enriched and warnings are
 /// recorded but the audit still passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditLevel {
     /// Reject tasks with untagged or vague criteria.
+    #[default]
     Strict,
     /// Warn but allow tasks through (auto-enrich untagged criteria).
     Lenient,
-}
-
-impl Default for AuditLevel {
-    fn default() -> Self {
-        Self::Strict
-    }
 }
 
 /// How an acceptance criterion will be verified.

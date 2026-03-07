@@ -7,10 +7,11 @@ use std::fmt;
 /// Different roles benefit from different recovery strategies:
 /// - Implementation timeouts: retry with session continuation to resume partial work
 /// - Review timeouts: skip review rather than blocking the pipeline
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TimeoutRecoveryStrategy {
     /// Treat timeout as a failure (existing behavior). Task transitions to failed state.
+    #[default]
     Fail,
     /// Retry with session continuation. For implementers, resumes from the last checkpoint.
     Retry,
@@ -18,12 +19,6 @@ pub enum TimeoutRecoveryStrategy {
     Skip,
     /// Double the timeout and retry once. Falls back to `Fail` if the extended timeout also expires.
     Extend,
-}
-
-impl Default for TimeoutRecoveryStrategy {
-    fn default() -> Self {
-        Self::Fail
-    }
 }
 
 impl fmt::Display for TimeoutRecoveryStrategy {

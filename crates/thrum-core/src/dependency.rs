@@ -20,20 +20,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 // ---------------------------------------------------------------------------
 
 /// The kind of dependency between two tasks.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DependencyKind {
     /// Task B must not start until task A is merged.
     /// This is the default / most common kind.
+    #[default]
     MustFinishBefore,
     /// Soft dependency: task B *should* run after A, but can proceed if A
     /// is stuck. The engine emits a warning but does not block dispatch.
     SoftOrder,
-}
-
-impl Default for DependencyKind {
-    fn default() -> Self {
-        Self::MustFinishBefore
-    }
 }
 
 /// A single dependency edge: "this task depends on `prerequisite`".
