@@ -1,8 +1,30 @@
 use crate::sync::SyncConfig;
-use crate::task::{AsilLevel, RepoName};
+use crate::task::RepoName;
 use crate::trust::TrustConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Automotive Safety Integrity Level (ISO 26262).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AsilLevel {
+    Qm,
+    AsilA,
+    AsilB,
+    AsilC,
+    AsilD,
+}
+
+impl std::fmt::Display for AsilLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AsilLevel::Qm => write!(f, "QM"),
+            AsilLevel::AsilA => write!(f, "ASIL A"),
+            AsilLevel::AsilB => write!(f, "ASIL B"),
+            AsilLevel::AsilC => write!(f, "ASIL C"),
+            AsilLevel::AsilD => write!(f, "ASIL D"),
+        }
+    }
+}
 
 /// Which gate checks to run for a repository.
 ///

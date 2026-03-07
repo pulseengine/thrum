@@ -4,7 +4,6 @@
 //! Built with axum for async HTTP serving.
 //! Includes an embedded HTMX-powered dashboard at `/dashboard`.
 
-mod a2a;
 mod dashboard;
 mod sse;
 mod ws;
@@ -133,17 +132,11 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/records", get(list_trace_records))
         .route("/api/v1/traces/matrix", get(trace_matrix))
-        .route("/api/v1/traces/needs.json", get(trace_needs_json))
         .route("/api/v1/sync", post(trigger_sync))
         // SSE event stream (kept for backwards compatibility)
         .route("/api/v1/events/stream", get(sse::event_stream))
         // WebSocket endpoint for bidirectional communication
         .route("/ws", get(ws::ws_handler))
-        // A2A protocol endpoints
-        .route("/.well-known/agent.json", get(a2a::agent_card))
-        .route("/a2a", post(a2a::jsonrpc_handler))
-        .route("/a2a/stream", post(a2a::streaming_handler))
-        .route("/a2a/subscribe/{task_id}", get(a2a::subscribe_handler))
         // Embedded web dashboard
         .merge(dashboard::dashboard_router())
         .layer(TraceLayer::new_for_http())
@@ -901,27 +894,6 @@ async fn trace_matrix(
     Ok(Json(matrix))
 }
 
-/// GET /api/v1/traces/needs.json — export trace records as sphinx-needs format.
-async fn trace_needs_json(
-    State(state): State<Arc<ApiState>>,
-    Query(query): Query<TraceRecordsQuery>,
-) -> Result<Json<thrum_core::sphinx_needs::NeedsJson>, AppError> {
-    let db = state.db();
-    let store = thrum_db::trace_store::TraceStore::new(db);
-    let records = store.list_all(query.task_id, query.requirement_id.as_deref())?;
-
-    let mut needs_json =
-        thrum_core::sphinx_needs::NeedsJson::new("thrum", env!("CARGO_PKG_VERSION"));
-    for record in &records {
-        let needs = thrum_core::sphinx_needs::trace_record_to_needs(record);
-        for need in needs {
-            needs_json.add(need);
-        }
-    }
-
-    Ok(Json(needs_json))
-}
-
 // ─── Sync ─────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -1430,124 +1402,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_with_shared_db_exposes_a2a_agent_card() {
-        // This exercises the exact ApiState::with_shared_db path that --serve uses
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.redb");
-        let shared_db = Arc::new(thrum_db::open_db(&db_path).unwrap());
-        let event_bus = EventBus::new();
-        let state = Arc::new(ApiState::with_shared_db(
-            shared_db,
-            dir.path().join("traces"),
-            None,
-            event_bus,
-        ));
-
-        let (base_url, _handle) = start_serve(state).await;
-
-        let resp = reqwest::get(format!("{base_url}/.well-known/agent.json"))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let card: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(card["name"], "Thrum");
-        assert_eq!(card["capabilities"]["streaming"], true);
-        // Agent card should advertise 3 skills: implement, review, status
-        assert_eq!(card["skills"].as_array().unwrap().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn serve_a2a_roundtrip_via_tcp() {
-        // Full A2A roundtrip through real HTTP: SendMessage → GetTask
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.redb");
-        let shared_db = Arc::new(thrum_db::open_db(&db_path).unwrap());
-        let event_bus = EventBus::new();
-        let state = Arc::new(ApiState::with_shared_db(
-            shared_db,
-            dir.path().join("traces"),
-            None,
-            event_bus,
-        ));
-
-        let (base_url, _handle) = start_serve(state).await;
-
-        let client = reqwest::Client::new();
-
-        // 1. Create a task via A2A SendMessage
-        let send_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "a2a.SendMessage",
-            "params": {
-                "message": {
-                    "message_id": "test-m1",
-                    "role": "user",
-                    "parts": [{"type": "text", "text": "Verify --serve flag\nEnd-to-end test"}]
-                },
-                "metadata": {"repo": "test-repo"}
-            }
-        });
-
-        let resp = client
-            .post(format!("{base_url}/a2a"))
-            .json(&send_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let rpc_resp: serde_json::Value = resp.json().await.unwrap();
-        assert!(rpc_resp["error"].is_null(), "expected no error: {rpc_resp}");
-        let task_id = rpc_resp["result"]["id"].as_str().unwrap().to_string();
-        assert!(task_id.starts_with("thrum-"));
-        assert_eq!(rpc_resp["result"]["status"]["state"], "submitted");
-        assert_eq!(rpc_resp["result"]["metadata"]["repo"], "test-repo");
-
-        // 2. Retrieve the same task via A2A GetTask
-        let get_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "a2a.GetTask",
-            "params": {"task_id": task_id}
-        });
-
-        let resp = client
-            .post(format!("{base_url}/a2a"))
-            .json(&get_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let rpc_resp: serde_json::Value = resp.json().await.unwrap();
-        assert!(rpc_resp["error"].is_null());
-        assert_eq!(rpc_resp["result"]["id"], task_id);
-
-        // 3. Verify the task also shows up in ListTasks
-        let list_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "a2a.ListTasks",
-            "params": {}
-        });
-
-        let resp = client
-            .post(format!("{base_url}/a2a"))
-            .json(&list_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let rpc_resp: serde_json::Value = resp.json().await.unwrap();
-        let tasks = rpc_resp["result"].as_array().unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0]["id"], task_id);
-    }
-
-    #[tokio::test]
     async fn serve_shared_event_bus_delivers_events() {
         // Verify that events emitted on a shared EventBus reach the API's SSE endpoint.
         // This is the core mechanism that makes --serve useful: the engine emits events
@@ -1595,61 +1449,6 @@ mod tests {
             event.kind,
             thrum_core::event::EventKind::TaskStateChange { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn serve_rest_and_a2a_share_state() {
-        // Verify that a task created via REST API is visible through A2A and vice versa.
-        // This confirms the shared Arc<Database> is working correctly under --serve.
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.redb");
-        let shared_db = Arc::new(thrum_db::open_db(&db_path).unwrap());
-        let event_bus = EventBus::new();
-        let state = Arc::new(ApiState::with_shared_db(
-            shared_db,
-            dir.path().join("traces"),
-            None,
-            event_bus,
-        ));
-
-        let (base_url, _handle) = start_serve(state).await;
-        let client = reqwest::Client::new();
-
-        // Create via REST
-        let create_body = serde_json::json!({
-            "repo": "cross-check",
-            "title": "REST-created task",
-            "description": "Should be visible via A2A"
-        });
-        let resp = client
-            .post(format!("{base_url}/api/v1/tasks"))
-            .json(&create_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 201);
-        let task: serde_json::Value = resp.json().await.unwrap();
-        let task_id = task["id"].as_i64().unwrap();
-
-        // Retrieve via A2A GetTask
-        let get_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "a2a.GetTask",
-            "params": {"task_id": format!("thrum-{task_id}")}
-        });
-        let resp = client
-            .post(format!("{base_url}/a2a"))
-            .json(&get_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let rpc_resp: serde_json::Value = resp.json().await.unwrap();
-        assert!(rpc_resp["error"].is_null());
-        assert_eq!(rpc_resp["result"]["id"], format!("thrum-{task_id}"));
-        assert_eq!(rpc_resp["result"]["metadata"]["repo"], "cross-check");
     }
 
     #[tokio::test]
@@ -1973,53 +1772,6 @@ mod tests {
         assert_eq!(json["entries"].as_array().unwrap().len(), 1);
         assert_eq!(json["entries"][0]["requirement_id"], "REQ-001");
         assert_eq!(json["entries"][0]["test_status"], true);
-    }
-
-    #[tokio::test]
-    async fn trace_needs_json_endpoint() {
-        let (state, _dir) = test_state();
-
-        {
-            use thrum_core::traceability::{TraceArtifact, TraceRecord};
-            let store = thrum_db::trace_store::TraceStore::new(state.db());
-            store
-                .insert(TraceRecord {
-                    id: 0,
-                    task_id: 1,
-                    requirement_id: "REQ-LOOM-001".into(),
-                    artifact: TraceArtifact::Requirement {
-                        title: "Add popcnt".into(),
-                        description: "Support popcount".into(),
-                    },
-                    created_at: chrono::Utc::now(),
-                })
-                .unwrap();
-        }
-
-        let app = api_router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/traces/needs.json")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["project"], "thrum");
-        assert!(
-            json["needs"]
-                .as_object()
-                .unwrap()
-                .contains_key("REQ_LOOM_001")
-        );
     }
 
     #[tokio::test]

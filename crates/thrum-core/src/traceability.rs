@@ -49,8 +49,6 @@ pub enum TraceArtifact {
     },
 }
 
-// TCL is defined in crate::safety::Tcl — use that for tool classification.
-
 /// Full traceability matrix for a release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceabilityMatrix {

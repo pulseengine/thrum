@@ -55,8 +55,8 @@ impl std::str::FromStr for RepoName {
     }
 }
 
-// Re-export from safety module — single source of truth.
-pub use crate::safety::AsilLevel;
+// Re-export from repo module for backward compatibility.
+pub use crate::repo::AsilLevel;
 
 /// Gate report summarizing verification results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
