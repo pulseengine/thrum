@@ -356,58 +356,68 @@ using the same `claude -p` invocation.
 
 ### Line Count Projection (Ultra-Thin)
 
-| Component | Current | Thin | Ultra-Thin |
-|-----------|---------|------|------------|
-| thrum-core | 13,977 | ~1,500 | ~1,200 |
-| thrum-db | 4,130 | ~1,200 | ~800 |
-| thrum-runner | 11,321 | ~1,200 | ~600 |
-| thrum-api | 6,904 | ~1,800 | ~1,200 |
-| thrum-cli | 4,008 | ~400 | ~300 |
-| **Total** | **40,340** | **~6,100** | **~4,100** |
+| Component | Original | Current | Thin | Ultra-Thin |
+|-----------|----------|---------|------|------------|
+| thrum-core | 13,977 | 13,859 | ~1,500 | ~1,200 |
+| thrum-db | 4,130 | 2,647 | ~1,200 | ~800 |
+| thrum-runner | 11,321 | 10,301 | ~1,200 | ~600 |
+| thrum-api | 6,904 | 6,848 | ~1,800 | ~1,200 |
+| thrum-cli | 4,008 | 3,879 | ~400 | ~300 |
+| **Total** | **40,340** | **39,202** | **~6,100** | **~4,100** |
 
 ---
 
-## Execution Order
+## Execution Progress
 
 The migration happens by **rewriting the core**, then **deleting** what becomes
 unreferenced. Not the reverse — removing modules first would break compilation.
 
-### Step 1: New `claude_code.rs` integration (replace backend stack)
+### Step 1: ✅ New `claude_code.rs` integration (DONE)
 
-Create `crates/thrum-runner/src/claude_code.rs` — the single module that
-replaces `backend.rs`, `claude.rs`, `anthropic.rs`, `openai_compat.rs`,
-`cli_agent.rs`, `subprocess.rs`, `sandbox.rs`, `shutdown.rs`, and
-`worktree.rs`:
+Created `crates/thrum-runner/src/claude_code.rs` (~390 lines) with:
+- `AgentConfig`, `AgentEvent`, `AgentResult`, `AgentHandle`, `AiResponse` types
+- `spawn_agent()`: invokes `claude -p` with `--output-format stream-json`,
+  parses NDJSON, streams typed events via mpsc channel
+- `invoke_streaming()`: bridge that returns `AiResponse` for pipeline compat
+- `load_agent_prompt()`: reads agent .md files, replaces `{{CLAUDE_MD}}`
+- `health_check()`: runs `claude --version`
 
-```rust
-pub async fn spawn_agent(config: &AgentConfig) -> Result<AgentHandle>
-```
+### Step 2: ✅ Delete old backend stack (DONE)
 
-This function:
-- Invokes `claude -p <prompt> --output-format stream-json`
-- Streams NDJSON events to an `mpsc::Receiver<AgentEvent>`
-- Returns `AgentResult` with `cost_usd`, `session_id`, and output
-- Flags: `--worktree`, `--permission-mode auto`, `--max-budget-usd`,
-  `--model`, `--resume`, `--agent`
+Deleted 5 modules (1,578 lines):
+- `backend.rs` (618 LOC) — AiBackend trait, BackendRegistry, AiRequest
+- `claude.rs` (385 LOC) — Claude CLI wrapper via subprocess
+- `anthropic.rs` (193 LOC) — Anthropic Messages API
+- `openai_compat.rs` (191 LOC) — OpenAI/Mistral/custom providers
+- `cli_agent.rs` (191 LOC) — generic CLI agent wrapper
 
-### Step 2: Rewrite `parallel.rs` pipeline
+Also migrated `ci.rs::dispatch_ci_fixer()` and `main.rs::invoke_planner()`
+to use `claude_code::invoke_streaming()`. Removed unused `async-openai` and
+`reqwest` dependencies.
 
-Replace the 3,935-line pipeline with ~400 lines:
-- Dispatch loop: claim task → spawn_agent → stream events → run gates
-- No backend registry, no sandbox config, no PID tracking
-- Gate execution stays (deterministic, no AI)
+**Current LOC**: 39,202 (down from 40,340 — net -1,138)
 
-### Step 3: Delete unreferenced modules
+### Step 3: Simplify deeply-integrated modules (IN PROGRESS)
 
-Once parallel.rs no longer imports them, delete:
-- Runner: anthropic, openai_compat, cli_agent, backend, sandbox, shutdown,
-  worktree, ci, coordination_hub, watcher, session_export
-- Core: a2a, safety, sphinx_needs, convergence, harness, consistency,
-  checkpoint, session_export, ci, coordination
-- API: a2a
-- DB: convergence_store, checkpoint_store, session_store, harness_store
+Analysis revealed most thrum-core modules are deeply woven into the pipeline:
+- `spec.rs`, `verification.rs`, `convergence.rs`, `harness.rs` → used by
+  gate execution and task state
+- `trust.rs`, `traceability.rs`, `memory.rs` → used by task, API, dashboard
+- `telemetry.rs`, `a2a.rs` → used by CLI, API
+- `subsample.rs` → used by gate.rs
 
-### Step 4: Simplify what remains
+Only `consistency.rs` and `safety.rs` are truly isolated (CLI-only). Mass
+deletion would require cascading changes across all crates.
+
+**Next actions**:
+1. Simplify `parallel.rs` — remove sandbox profile creation, observer mode,
+   and watcher setup that are no longer needed in the thin architecture
+2. Remove `consistency.rs` and `safety.rs` with their CLI commands
+3. Simplify `shutdown.rs` — the old ProcessTracker was designed for managing
+   ClaudeCliBackend subprocesses; now it just needs startup recovery
+4. Make `a2a.rs`, `sphinx_needs.rs`, `harness.rs` optional (feature-gated)
+
+### Step 4: Simplify what remains (TODO)
 
 - `event.rs`: 1,251 → ~100 lines (5 events)
 - `gate.rs`: 1,415 → ~400 lines (just run commands)
