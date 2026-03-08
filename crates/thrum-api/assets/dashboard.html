@@ -13,135 +13,159 @@
     <script src="https://unpkg.com/idiomorph@0.3.0/dist/idiomorph-ext.min.js"></script>
 </head>
 <body hx-ext="morph">
-    <div class="container">
-        <header>
-            <h1>thrum</h1>
-            <div class="version">
-                <span class="connection-dot" id="conn-dot"></span>
-                <span class="htmx-indicator pulse" id="poll-indicator"></span>
-                dashboard
-                <a href="/dashboard/help" class="header-help-link" title="Pipeline reference and documentation">?</a>
-            </div>
-        </header>
-
-        <!-- Budget Usage — event-driven, refreshes on BudgetUpdated events -->
-        <div id="budget-bar"
-             hx-get="/dashboard/partials/budget"
-             hx-trigger="load, refreshBudget"
-             hx-swap="morph:innerHTML"
-             hx-indicator="#poll-indicator">
-        </div>
-
-        <!-- Status Counts — event-driven, refreshes on task state changes -->
-        <div id="status-counts"
-             hx-get="/dashboard/partials/status"
-             hx-trigger="load, refreshStatus"
-             hx-swap="morph:innerHTML"
-             hx-indicator="#poll-indicator">
-        </div>
-
-        <!-- Pipeline Legend — collapsible key showing pipeline flow -->
-        <details class="pipeline-legend">
-            <summary>Pipeline Legend &mdash; hover timeline steps for details</summary>
-            <div class="legend-content">
-                <div class="legend-flow">
-                    <a href="/dashboard/help#pending" class="timeline-step" title="Pending: Task is queued">P</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#implementing" class="timeline-step active" title="Implementing: Agent writing code">I</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#gate1" class="timeline-step" title="Gate 1: Quality checks (fmt, clippy, test)">G1</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#reviewing" class="timeline-step" title="Reviewing: AI reviewer analyzing code">R</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#gate2" class="timeline-step" title="Gate 2: Proof checks (Z3, Rocq)">G2</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#approval" class="timeline-step" title="Awaiting Approval: Needs human review">A</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#integrating" class="timeline-step" title="Integrating: Merging into target branch">Int</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#ci" class="timeline-step" title="Awaiting CI: PR pushed, waiting for CI">CI</a>
-                    <span class="flow-arrow">&rarr;</span>
-                    <a href="/dashboard/help#merged" class="timeline-step done" title="Merged: Task complete">M</a>
-                </div>
-                <div class="legend-colors">
-                    <div><span class="timeline-step">P</span> Not reached</div>
-                    <div><span class="timeline-step done">P</span> Completed</div>
-                    <div><span class="timeline-step active">I</span> Active</div>
-                    <div><span class="timeline-step failed">G1</span> Failed</div>
-                    <a href="/dashboard/help" class="legend-help-link">Full pipeline docs &rarr;</a>
+    <div class="layout">
+        <!-- Left Sidebar -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h1>thrum</h1>
+                <div class="sidebar-meta">
+                    <span class="connection-dot" id="conn-dot"></span>
+                    <span class="htmx-indicator pulse" id="poll-indicator"></span>
+                    <a href="/dashboard/help" class="header-help-link" title="Pipeline reference">?</a>
                 </div>
             </div>
-        </details>
 
-        <!-- Task Queue — event-driven, refreshes on task state changes -->
-        <div class="section">
-            <h2 title="All tasks in the pipeline with their current status, retry count, and available actions. Tasks move through: Pending → Implementing → Gate 1 → Review → Gate 2 → Approval → Integration → Merged.">Task Queue</h2>
-            <p class="section-description">Tasks progressing through the pipeline — click a row for details</p>
-            <!-- Action result lives OUTSIDE the morphed container so morph cycles don't clear it -->
-            <div id="task-action-result"></div>
-            <div id="task-table"
-                 hx-get="/dashboard/partials/tasks"
-                 hx-trigger="load, refreshTasks"
+            <!-- Budget compact -->
+            <div id="budget-bar" class="sidebar-budget"
+                 hx-get="/dashboard/partials/budget"
+                 hx-trigger="load, refreshBudget"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
-        </div>
 
-        <!-- Agent Activity — real-time via SSE -->
-        <div class="section">
-            <h2 title="Live view of AI agents working on tasks. Each card shows the agent's current pipeline stage, file changes, and real-time output. Updates automatically via Server-Sent Events.">Agent Activity <span class="section-badge" id="agent-count"></span></h2>
-            <p class="section-description">Live AI agent sessions — cards update in real-time as agents implement, review, and gate-check tasks</p>
-            <div id="agent-grid" class="agent-grid">
-                <div class="empty" id="no-agents">Waiting for agent events&hellip;</div>
-            </div>
-        </div>
-
-        <!-- Remote Sync Controls -->
-        <div class="section">
-            <h2 title="Trigger a git fetch + rebase for repository branches. Pulls upstream changes from the remote and rebases active task branches. Conflicts are resolved by a rebase agent.">Remote Sync</h2>
-            <p class="section-description">Fetch upstream changes and rebase active task branches onto updated main</p>
-            <div class="sync-controls">
-                <input type="text" id="sync-repo" class="sync-input" placeholder="repo name (e.g. loom)">
-                <button class="btn btn-sync" onclick="triggerSync()">Sync Now</button>
-            </div>
-            <div id="sync-log" class="event-log"></div>
-        </div>
-
-        <!-- Memory Entries — event-driven, refreshes on MemoryUpdated events -->
-        <div class="section">
-            <h2 title="Persistent context entries used by agents across retries. Stores error patterns, architectural decisions, and contextual hints so agents learn from previous failures instead of repeating mistakes.">Memory</h2>
-            <p class="section-description">Persistent context for agents — error patterns, decisions, and hints that carry across retries</p>
-            <div id="memory-section"
-                 hx-get="/dashboard/partials/memory"
-                 hx-trigger="load, refreshMemory"
+            <!-- Status Counts compact -->
+            <div id="status-counts" class="sidebar-status"
+                 hx-get="/dashboard/partials/status"
+                 hx-trigger="load, refreshStatus"
                  hx-swap="morph:innerHTML"
                  hx-indicator="#poll-indicator">
             </div>
-        </div>
 
-        <!-- Traceability — event-driven, refreshes on task state changes -->
-        <div class="section">
-            <h2>Traceability</h2>
-            <div id="traceability-section"
-                 hx-get="/dashboard/partials/traceability"
-                 hx-trigger="load, refreshTraceability"
-                 hx-swap="morph:innerHTML"
-                 hx-indicator="#poll-indicator">
+            <!-- Task List sidebar nav -->
+            <div class="sidebar-tasks">
+                <div class="sidebar-section-header">
+                    <span class="sidebar-section-title">Tasks</span>
+                    <span class="section-badge" id="task-count-badge"></span>
+                </div>
+                <div id="task-action-result"></div>
+                <div id="task-table"
+                     hx-get="/dashboard/partials/tasks"
+                     hx-trigger="load, refreshTasks"
+                     hx-swap="morph:innerHTML"
+                     hx-indicator="#poll-indicator">
+                </div>
             </div>
-        </div>
+        </aside>
 
-        <!-- Activity Log — event-driven, refreshes on pipeline events -->
-        <div class="section">
-            <h2 title="Pipeline events showing gate results (pass/fail), task state transitions, errors, and CI status updates. Generic infrastructure messages are filtered out — only meaningful pipeline activity is shown.">Pipeline Events</h2>
-            <p class="section-description">Gate results, state transitions, and errors — filtered to meaningful pipeline activity</p>
-            <div id="activity-log"
-                 hx-get="/dashboard/partials/activity"
-                 hx-trigger="load, refreshActivity"
-                 hx-swap="morph:innerHTML"
-                 hx-indicator="#poll-indicator">
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Tab bar -->
+            <div class="main-tabs">
+                <button class="main-tab active" data-tab="detail" onclick="switchTab('detail')">Task Detail</button>
+                <button class="main-tab" data-tab="agents" onclick="switchTab('agents')">
+                    Agents <span class="tab-badge" id="agent-count"></span>
+                </button>
+                <button class="main-tab" data-tab="activity" onclick="switchTab('activity')">Activity</button>
+                <button class="main-tab" data-tab="tools" onclick="switchTab('tools')">Tools</button>
             </div>
-            <div id="event-log" class="event-log"></div>
-        </div>
+
+            <!-- Tab: Task Detail -->
+            <div class="tab-panel active" id="tab-detail">
+                <div id="main-task-detail" class="task-detail-panel">
+                    <div class="empty-detail">
+                        <div class="empty-detail-icon">&#x2190;</div>
+                        <div class="empty-detail-text">Select a task from the sidebar</div>
+                        <div class="empty-detail-hint">Click any task to view details, gate reports, and session logs</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab: Agent Activity -->
+            <div class="tab-panel" id="tab-agents">
+                <div id="agent-grid" class="agent-grid">
+                    <div class="empty" id="no-agents">Waiting for agent events&hellip;</div>
+                </div>
+            </div>
+
+            <!-- Tab: Activity -->
+            <div class="tab-panel" id="tab-activity">
+                <details class="pipeline-legend">
+                    <summary>Pipeline Legend</summary>
+                    <div class="legend-content">
+                        <div class="legend-flow">
+                            <a href="/dashboard/help#pending" class="timeline-step" title="Pending">P</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#implementing" class="timeline-step active" title="Implementing">I</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#gate1" class="timeline-step" title="Gate 1">G1</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#reviewing" class="timeline-step" title="Reviewing">R</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#gate2" class="timeline-step" title="Gate 2">G2</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#approval" class="timeline-step" title="Approval">A</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#integrating" class="timeline-step" title="Integrating">Int</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#ci" class="timeline-step" title="CI">CI</a>
+                            <span class="flow-arrow">&rarr;</span>
+                            <a href="/dashboard/help#merged" class="timeline-step done" title="Merged">M</a>
+                        </div>
+                        <div class="legend-colors">
+                            <div><span class="timeline-step">P</span> Not reached</div>
+                            <div><span class="timeline-step done">P</span> Completed</div>
+                            <div><span class="timeline-step active">I</span> Active</div>
+                            <div><span class="timeline-step failed">G1</span> Failed</div>
+                            <a href="/dashboard/help" class="legend-help-link">Full docs &rarr;</a>
+                        </div>
+                    </div>
+                </details>
+
+                <div class="main-section">
+                    <h3>Traceability</h3>
+                    <div id="traceability-section"
+                         hx-get="/dashboard/partials/traceability"
+                         hx-trigger="load, refreshTraceability"
+                         hx-swap="morph:innerHTML"
+                         hx-indicator="#poll-indicator">
+                    </div>
+                </div>
+
+                <div class="main-section">
+                    <h3>Pipeline Events</h3>
+                    <div id="activity-log"
+                         hx-get="/dashboard/partials/activity"
+                         hx-trigger="load, refreshActivity"
+                         hx-swap="morph:innerHTML"
+                         hx-indicator="#poll-indicator">
+                    </div>
+                    <div id="event-log" class="event-log"></div>
+                </div>
+            </div>
+
+            <!-- Tab: Tools -->
+            <div class="tab-panel" id="tab-tools">
+                <div class="main-section">
+                    <h3>Remote Sync</h3>
+                    <p class="section-description">Fetch upstream changes and rebase active task branches</p>
+                    <div class="sync-controls">
+                        <input type="text" id="sync-repo" class="sync-input" placeholder="repo name (e.g. loom)">
+                        <button class="btn btn-sync" onclick="triggerSync()">Sync Now</button>
+                    </div>
+                    <div id="sync-log" class="event-log"></div>
+                </div>
+                <div class="main-section">
+                    <h3>Memory</h3>
+                    <p class="section-description">Persistent context for agents across retries</p>
+                    <div id="memory-section"
+                         hx-get="/dashboard/partials/memory"
+                         hx-trigger="load, refreshMemory"
+                         hx-swap="morph:innerHTML"
+                         hx-indicator="#poll-indicator">
+                    </div>
+                </div>
+            </div>
+        </main>
     </div>
 
     <!-- Reject Modal -->
@@ -161,23 +185,55 @@
 
     <script>
 
+    // ── Tab Switching ────────────────────────────────────────────
+    function switchTab(tabId) {
+        document.querySelectorAll('.main-tab').forEach(function(t) {
+            t.classList.toggle('active', t.dataset.tab === tabId);
+        });
+        document.querySelectorAll('.tab-panel').forEach(function(p) {
+            p.classList.toggle('active', p.id === 'tab-' + tabId);
+        });
+    }
+
+    // ── Task Selection (sidebar click loads detail) ─────────────
+    var selectedTaskId = null;
+
+    function selectTask(taskId) {
+        selectedTaskId = taskId;
+        // Highlight in sidebar
+        document.querySelectorAll('.sidebar-task-item').forEach(function(el) {
+            el.classList.toggle('selected', el.dataset.taskId == taskId);
+        });
+        // Switch to detail tab
+        switchTab('detail');
+        // Load detail via trusted server endpoint
+        var panel = document.getElementById('main-task-detail');
+        var loadingEl = document.createElement('div');
+        loadingEl.className = 'loading-detail';
+        loadingEl.textContent = 'Loading\u2026';
+        panel.textContent = '';
+        panel.appendChild(loadingEl);
+        // Use htmx to load the partial safely
+        panel.setAttribute('hx-get', '/dashboard/partials/task-detail/' + taskId);
+        panel.setAttribute('hx-swap', 'innerHTML');
+        panel.setAttribute('hx-trigger', 'load');
+        htmx.process(panel);
+        htmx.trigger(panel, 'load');
+    }
+
     // ── Form Protection Layer ────────────────────────────────────
-    // Prevents HTMX morph refreshes from destroying active user input.
 
     function sectionHasActiveForm(sectionId) {
         var section = document.getElementById(sectionId);
         if (!section) return false;
-        // Check for focused inputs
         if (section.contains(document.activeElement) &&
             (document.activeElement.tagName === 'INPUT' ||
              document.activeElement.tagName === 'TEXTAREA' ||
              document.activeElement.tagName === 'SELECT')) {
             return true;
         }
-        // Check for checked bulk-action checkboxes
         var checked = section.querySelectorAll('input[type="checkbox"]:checked');
         if (checked.length > 0) return true;
-        // Check for open modals
         var modals = document.querySelectorAll('.modal-backdrop.active');
         if (modals.length > 0) return true;
         return false;
@@ -206,7 +262,6 @@
 
     function safeRefreshSection(sectionId, eventName) {
         if (sectionHasActiveForm(sectionId)) {
-            // Defer until forms are no longer active
             if (!window._pendingRefreshes) window._pendingRefreshes = {};
             window._pendingRefreshes[sectionId] = eventName;
             return;
@@ -227,13 +282,11 @@
         }
     }
 
-    // Flush pending refreshes when user finishes interacting with forms
     document.addEventListener('focusout', function() {
         setTimeout(flushPendingRefreshes, 100);
     });
 
     // ── Surgical Update Functions ────────────────────────────────
-    // Update specific data without full HTML round-trips.
 
     function updateStatusCountsSurgically() {
         fetch('/dashboard/api/status')
@@ -242,7 +295,6 @@
                 var el = document.getElementById('status-counts');
                 if (!el) return;
                 var spans = el.querySelectorAll('.stat-value');
-                // Only update if the section isn't being interacted with
                 if (!sectionHasActiveForm('status-counts')) {
                     spans.forEach(function(span) {
                         var label = span.previousElementSibling;
@@ -256,7 +308,7 @@
                     });
                 }
             })
-            .catch(function() {}); // silently fail — next event will retry
+            .catch(function() {});
     }
 
     function updateBudgetSurgically() {
@@ -275,7 +327,6 @@
     }
 
     // ── Debounced Refresh Timers ─────────────────────────────────
-    // Batch rapid events to avoid excessive DOM updates.
 
     var _taskRefreshTimer = null;
     var _traceRefreshTimer = null;
@@ -295,9 +346,7 @@
         }, 2000);
     }
 
-    // ── Task Actions (via fetch, not hx-post — morph-safe) ─────
-    // Buttons rendered inside the morphed #task-table use onclick+fetch
-    // because idiomorph morph cycles don't reliably bind hx-* attributes.
+    // ── Task Actions (via fetch, morph-safe) ─────────────────────
 
     function taskAction(url, body, triggerBtn) {
         var opts = { method: 'POST' };
@@ -305,7 +354,6 @@
             opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
             opts.body = body;
         }
-        // Disable the triggering button to prevent double-clicks and show feedback
         if (triggerBtn) {
             triggerBtn.disabled = true;
             triggerBtn.dataset.originalText = triggerBtn.textContent;
@@ -313,18 +361,15 @@
         }
         fetch(url, opts)
             .then(function(r) {
-                if (!r.ok) {
-                    throw new Error('Server returned ' + r.status + ' ' + r.statusText);
-                }
+                if (!r.ok) throw new Error('Server returned ' + r.status + ' ' + r.statusText);
                 return r.text();
             })
-            .then(function(html) {
-                showActionResult(html);
+            .then(function(text) {
+                showActionResult(text);
                 safeRefreshSection('task-table', 'refreshTasks');
                 safeRefreshSection('status-counts', 'refreshStatus');
             })
             .catch(function(err) {
-                // Build error message safely using DOM methods (no raw innerHTML)
                 var errDiv = document.createElement('div');
                 errDiv.className = 'action-result error';
                 errDiv.textContent = 'Action failed: ' + err.message;
@@ -340,12 +385,12 @@
             });
     }
 
-    // Show a result message in the action-result area.
-    // Banners persist until the user dismisses them (no auto-clear timeout).
-    function showActionResult(html) {
+    function showActionResult(content) {
         var el = document.getElementById('task-action-result');
         if (!el) return;
-        el.innerHTML = html;
+        // Use HTMX swap for safe server-rendered HTML
+        el.setAttribute('hx-swap', 'innerHTML');
+        htmx.swap(el, content, {swapStyle: 'innerHTML'});
         addDismissButton(el);
     }
 
@@ -399,12 +444,11 @@
         }
     });
 
-    // ── WebSocket + SSE Fallback for Agent Activity & Event Stream ──
+    // ── WebSocket + SSE Fallback ─────────────────────────────────
     var agents = {};
     var MAX_LOG_LINES = 200;
     var MAX_AGENT_LOG = 50;
 
-    // Connection state
     var ws = null;
     var evtSource = null;
     var wsReconnectDelay = 1000;
@@ -423,7 +467,6 @@
         }
     }
 
-    // ── WebSocket connection ────────────────────────────────────
     function connectWebSocket() {
         var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         var url = proto + '//' + location.host + '/ws';
@@ -431,16 +474,14 @@
         try {
             ws = new WebSocket(url);
         } catch (e) {
-            // WebSocket not available, fall back to SSE
             connectSSE();
             return;
         }
 
         ws.onopen = function() {
             usingWebSocket = true;
-            wsReconnectDelay = 1000; // reset backoff on success
+            wsReconnectDelay = 1000;
             setConnected(true);
-            // Close any SSE fallback that might be running
             if (evtSource) {
                 evtSource.close();
                 evtSource = null;
@@ -456,7 +497,7 @@
             } else if (msg.type === 'lagged') {
                 appendLog('warn', 'Skipped ' + msg.skipped + ' events (client lagged)');
             } else if (msg.type === 'pong') {
-                // heartbeat response, no action needed
+                // heartbeat
             } else if (msg.type === 'error') {
                 appendLog('error', 'WS error: ' + msg.message);
             }
@@ -465,7 +506,6 @@
         ws.onclose = function() {
             setConnected(false);
             ws = null;
-            // Reconnect with exponential backoff
             wsReconnectTimer = setTimeout(function() {
                 wsReconnectDelay = Math.min(wsReconnectDelay * 2, wsMaxReconnectDelay);
                 connectWebSocket();
@@ -473,9 +513,6 @@
         };
 
         ws.onerror = function() {
-            // onerror is always followed by onclose, which handles reconnect.
-            // If this is the very first connection attempt and it fails,
-            // fall back to SSE immediately.
             if (!usingWebSocket && !evtSource) {
                 if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
                 ws.close();
@@ -485,9 +522,8 @@
         };
     }
 
-    // ── SSE fallback ────────────────────────────────────────────
     function connectSSE() {
-        if (evtSource) return; // already connected
+        if (evtSource) return;
 
         evtSource = new EventSource('/api/v1/events/stream');
 
@@ -510,7 +546,6 @@
         };
     }
 
-    // ── Send command via WebSocket ──────────────────────────────
     function wsSendCommand(command, payload) {
         if (ws && ws.readyState === WebSocket.OPEN) {
             var msg = { command: command };
@@ -521,7 +556,6 @@
         return false;
     }
 
-    // Start connection (WebSocket first, SSE as fallback)
     connectWebSocket();
 
     // ── Event Router ────────────────────────────────────────────
@@ -538,6 +572,7 @@
             }
             renderAgentCard(d.agent_id);
             appendLog('info', d.agent_id + ' started on ' + d.task_id);
+            updateAgentTabBadge();
         }
         else if (kind.AgentOutput) {
             var d = kind.AgentOutput;
@@ -556,10 +591,10 @@
             var status = d.success ? 'OK' : 'FAIL';
             appendLog(d.success ? 'info' : 'error',
                 d.agent_id + ' finished (' + status + ', ' + d.elapsed_secs.toFixed(1) + 's)');
-            // Refresh task table and status on agent completion
             safeRefreshSection('task-table', 'refreshTasks');
             safeRefreshSection('status-counts', 'refreshStatus');
             debouncedActivityRefresh();
+            updateAgentTabBadge();
         }
         else if (kind.TaskStateChange) {
             var d = kind.TaskStateChange;
@@ -570,7 +605,6 @@
                 }
             }
             appendLog('info', d.task_id + ' (' + d.repo + '): ' + d.from + ' \u2192 ' + d.to);
-            // Debounced refresh to batch rapid state changes
             if (_taskRefreshTimer) clearTimeout(_taskRefreshTimer);
             _taskRefreshTimer = setTimeout(function() {
                 _taskRefreshTimer = null;
@@ -579,6 +613,13 @@
                 safeRefreshSection('traceability-section', 'refreshTraceability');
             }, 500);
             debouncedActivityRefresh();
+            // Auto-refresh selected task detail
+            if (selectedTaskId) {
+                var tid = taskIdNumber(d.task_id);
+                if (tid !== null && tid == selectedTaskId) {
+                    selectTask(selectedTaskId);
+                }
+            }
         }
         else if (kind.GateStarted) {
             var d = kind.GateStarted;
@@ -596,7 +637,6 @@
             appendLog(d.passed ? 'info' : 'error',
                 d.task_id + ': gate ' + d.level + ' ' + status +
                 ' (' + d.duration_secs.toFixed(1) + 's)');
-            // Refresh task table, status counts, and traceability on gate completion
             safeRefreshSection('task-table', 'refreshTasks');
             safeRefreshSection('status-counts', 'refreshStatus');
             safeRefreshSection('traceability-section', 'refreshTraceability');
@@ -630,14 +670,12 @@
         }
         else if (kind.EngineLog) {
             var d = kind.EngineLog;
-            // Filter out generic infrastructure noise — only show pipeline-meaningful messages
             if (isPipelineLogMessage(d.message)) {
                 var level = d.level === 'Error' ? 'error' :
                             d.level === 'Warn' ? 'warn' : 'info';
                 appendLog(level, d.message);
             }
         }
-        // Sync events
         else if (kind.SyncStarted) {
             var d = kind.SyncStarted;
             appendSyncLog('info', 'Sync started for ' + d.repo);
@@ -661,7 +699,6 @@
             var d = kind.SyncFailed;
             appendSyncLog('error', 'Sync failed for ' + d.repo + ': ' + d.error);
         }
-        // Dashboard-originated events
         else if (kind === 'BudgetUpdated' || kind.BudgetUpdated !== undefined) {
             updateBudgetSurgically();
             safeRefreshSection('budget-bar', 'refreshBudget');
@@ -704,7 +741,20 @@
     function updateAgentCount() {
         var count = Object.keys(agents).length;
         var badge = document.getElementById('agent-count');
-        badge.textContent = count > 0 ? count : '';
+        if (badge) badge.textContent = count > 0 ? count : '';
+        updateAgentTabBadge();
+    }
+
+    function updateAgentTabBadge() {
+        var active = 0;
+        for (var aid in agents) {
+            if (!agents[aid].finished_at) active++;
+        }
+        var badge = document.getElementById('agent-count');
+        if (badge) {
+            badge.textContent = active > 0 ? active : '';
+            badge.classList.toggle('has-active', active > 0);
+        }
     }
 
     function pushAgentLog(agentId, stream, line) {
@@ -717,7 +767,6 @@
         }
     }
 
-    // ── Auto-collapse & elapsed helpers ─────────────────────────
     var COLLAPSE_DELAY_MS = 60000;
 
     function scheduleCollapse(agentId) {
@@ -753,7 +802,6 @@
         return isNaN(n) ? null : n;
     }
 
-    // Tick elapsed timers every second
     setInterval(function() {
         for (var aid in agents) {
             var a = agents[aid];
@@ -786,7 +834,6 @@
 
         var stageClass = stageToClass(a.stage);
 
-        // Header with link to task detail
         var header = document.createElement('div');
         header.className = 'agent-header';
         var titleId = taskIdNumber(a.task_id);
@@ -804,7 +851,6 @@
         header.appendChild(badge);
         card.appendChild(header);
 
-        // Meta: repo + elapsed timer
         var meta = document.createElement('div');
         meta.className = 'agent-meta';
         var repo = document.createElement('span');
@@ -822,7 +868,6 @@
         meta.appendChild(elapsed);
         card.appendChild(meta);
 
-        // File stats
         if (a.diff) {
             var filesDiv = document.createElement('div');
             filesDiv.className = 'agent-files';
@@ -839,7 +884,6 @@
             card.appendChild(filesDiv);
         }
 
-        // Log
         if (a.log.length > 0) {
             var logDiv = document.createElement('div');
             logDiv.className = 'agent-log';
@@ -870,6 +914,7 @@
     // ── Live Event Log ──────────────────────────────────────────
     function appendLog(level, message) {
         var log = document.getElementById('event-log');
+        if (!log) return;
         var now = new Date().toLocaleTimeString('en-GB', { hour12: false });
 
         var entry = document.createElement('div');
@@ -897,7 +942,6 @@
         log.scrollTop = log.scrollHeight;
     }
 
-    // ── Add dismiss buttons to action results after swap ────────
     document.body.addEventListener('htmx:afterSwap', function(event) {
         if (event.detail.target.id === 'task-action-result') {
             addDismissButton(event.detail.target);
@@ -911,9 +955,6 @@
         return String(s).replace(/[^a-zA-Z0-9-]/g, '_');
     }
 
-    // Filter out generic infrastructure noise from EngineLog messages.
-    // Returns true for pipeline-meaningful messages (gate results, state changes,
-    // errors, budget events). Returns false for config loading, CLI invocations, etc.
     var INFRA_NOISE_PATTERNS = [
         'loaded pipeline config',
         'loaded repos config',
@@ -970,6 +1011,7 @@
 
     function appendSyncLog(level, message) {
         var log = document.getElementById('sync-log');
+        if (!log) return;
         var now = new Date().toLocaleTimeString('en-GB', { hour12: false });
 
         var entry = document.createElement('div');

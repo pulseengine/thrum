@@ -859,18 +859,12 @@ async fn tasks_partial(State(state): State<Arc<ApiState>>) -> Result<Html<String
         return Ok(Html(html));
     }
 
-    html.push_str("<table class=\"task-table\">");
-    html.push_str(
-        "<thead><tr>\
-         <th>ID</th><th>Repo</th><th>Title</th><th>Status</th><th>Timeline</th><th>Retries</th><th>Actions</th>\
-         </tr></thead><tbody>",
-    );
-
+    // Render as sidebar task items (not a table)
+    html.push_str("<div class=\"sidebar-task-list\">");
     for task in &tasks {
-        render_task_row_into(&mut html, task);
+        render_sidebar_task_item(&mut html, task);
     }
-
-    html.push_str("</tbody></table>");
+    html.push_str("</div>");
     Ok(Html(html))
 }
 
@@ -1260,6 +1254,68 @@ async fn task_detail_partial(
          <div class=\"session-list\" style=\"margin-top:8px;\"></div>\
          </details></div>",
     );
+
+    // Action buttons — retry, status, review, delete
+    let is_failed = matches!(
+        task.status,
+        TaskStatus::Gate1Failed { .. }
+            | TaskStatus::Gate2Failed { .. }
+            | TaskStatus::Gate3Failed { .. }
+            | TaskStatus::Rejected { .. }
+    );
+    html.push_str(
+        "<div style=\"margin-top:16px;padding-top:12px;border-top:1px solid var(--border);\
+         display:flex;gap:6px;align-items:center;flex-wrap:wrap;\">",
+    );
+    if task.status.needs_human() {
+        let _ = write!(
+            html,
+            "<a href=\"/dashboard/tasks/{id}/review\" \
+             class=\"btn btn-approve btn-sm\">Review Diff</a>",
+        );
+    }
+    if is_failed {
+        let _ = write!(
+            html,
+            "<button class=\"btn btn-retry btn-sm\" \
+             onclick=\"retryTask({id}, this)\">\u{21bb} Retry</button>",
+        );
+    }
+    // PR link
+    match &task.status {
+        TaskStatus::AwaitingCI {
+            pr_number, pr_url, ..
+        }
+        | TaskStatus::CIFailed {
+            pr_number, pr_url, ..
+        } => {
+            let url = escape_html(pr_url);
+            let _ = write!(
+                html,
+                "<a href=\"{url}\" target=\"_blank\" rel=\"noopener\" \
+                 class=\"btn btn-pr btn-sm\">PR #{pr_number}</a>",
+            );
+        }
+        _ => {}
+    }
+    let _ = write!(
+        html,
+        "<select class=\"status-select\" name=\"status\" \
+         onchange=\"setTaskStatus({id}, this.value); this.selectedIndex=0;\">\
+         <option value=\"\" selected disabled>\u{2699} Set Status</option>\
+         <option value=\"pending\">Reset to Pending</option>\
+         <option value=\"approved\">Set Approved</option>\
+         <option value=\"merged\">Mark Merged</option>\
+         <option value=\"rejected\">Mark Rejected</option>\
+         </select>",
+    );
+    let _ = write!(
+        html,
+        "<button class=\"btn btn-reject btn-sm\" \
+         onclick=\"deleteTask({id}, this)\" \
+         title=\"Delete TASK-{id:04}\">\u{2715} Delete</button>",
+    );
+    html.push_str("</div>");
 
     html.push_str("</div>");
     Ok(Html(html))
@@ -2082,64 +2138,6 @@ async fn budget_json(
 
 // ─── Helpers ────────────────────────────────────────────────────────────
 
-/// Stage name, description, and docs anchor for pipeline timeline tooltips.
-const PIPELINE_STEPS: [(&str, &str, &str, &str); 9] = [
-    (
-        "P",
-        "Pending",
-        "Task is queued and waiting for an agent to pick it up.",
-        "pending",
-    ),
-    (
-        "I",
-        "Implementing",
-        "An agent is actively writing code for this task.",
-        "implementing",
-    ),
-    (
-        "G1",
-        "Gate 1: Quality",
-        "Automated quality checks: cargo fmt, clippy, and tests.",
-        "gate1",
-    ),
-    (
-        "R",
-        "Reviewing",
-        "AI reviewer is analyzing the implementation for correctness.",
-        "reviewing",
-    ),
-    (
-        "G2",
-        "Gate 2: Proof",
-        "Formal verification checks: Z3 and Rocq proofs.",
-        "gate2",
-    ),
-    (
-        "A",
-        "Awaiting Approval",
-        "Implementation passed gates; waiting for human approval.",
-        "approval",
-    ),
-    (
-        "Int",
-        "Integrating",
-        "Merging changes into the target branch.",
-        "integrating",
-    ),
-    (
-        "CI",
-        "Awaiting CI",
-        "PR created; waiting for CI pipeline to pass.",
-        "ci",
-    ),
-    (
-        "M",
-        "Merged",
-        "Task is complete and merged into the main branch.",
-        "merged",
-    ),
-];
-
 /// Status badge tooltip text: explains the current state and what happens next.
 /// Build a tooltip string for the task status badge.
 ///
@@ -2223,216 +2221,43 @@ fn status_tooltip_static(status: &TaskStatus) -> &'static str {
     }
 }
 
-/// Render an inline timeline showing pipeline progress as small step indicators.
+/// Render a compact sidebar task item for the split-pane layout.
 ///
-/// Each step has a tooltip with the full stage name and description, and links
-/// to the relevant section of the help page.
-fn render_inline_timeline(status: &TaskStatus) -> String {
-    let stage = match status {
-        TaskStatus::Pending => 0,
-        TaskStatus::Claimed { .. } => 0,
-        TaskStatus::Implementing { .. } => 1,
-        TaskStatus::Gate1Failed { .. } => 2,
-        TaskStatus::Reviewing { .. } => 3,
-        TaskStatus::Gate2Failed { .. } => 4,
-        TaskStatus::AwaitingApproval { .. } => 5,
-        TaskStatus::Approved => 5,
-        TaskStatus::Rejected { .. } => 5,
-        TaskStatus::Integrating => 6,
-        TaskStatus::Gate3Failed { .. } => 6,
-        TaskStatus::AwaitingCI { .. } => 7,
-        TaskStatus::CIFailed { .. } => 7,
-        TaskStatus::Merged { .. } => 8,
-    };
-
-    let is_failed = matches!(
-        status,
-        TaskStatus::Gate1Failed { .. }
-            | TaskStatus::Gate2Failed { .. }
-            | TaskStatus::Gate3Failed { .. }
-            | TaskStatus::CIFailed { .. }
-            | TaskStatus::Rejected { .. }
-    );
-
-    let mut out = String::with_capacity(512);
-    for (i, &(abbr, name, desc, anchor)) in PIPELINE_STEPS.iter().enumerate() {
-        let class = if i < stage {
-            "timeline-step done"
-        } else if i == stage && is_failed {
-            "timeline-step failed"
-        } else if i == stage {
-            "timeline-step active"
-        } else {
-            "timeline-step"
-        };
-        let _ = write!(
-            out,
-            "<a href=\"/dashboard/help#{anchor}\" class=\"{class}\" \
-             title=\"{name}: {desc}\">{abbr}</a>",
-        );
-    }
-    out
-}
-
-/// Write a single `<tr>` for a task into the buffer.
-fn render_task_row_into(buf: &mut String, task: &thrum_core::task::Task) {
+/// Each item shows: task ID, title, status badge, repo, and retry count.
+/// Clicking selects the task and loads its detail in the main panel.
+/// Action buttons (retry, delete, status) are available in the detail view.
+fn render_sidebar_task_item(buf: &mut String, task: &thrum_core::task::Task) {
     let id = task.id.0;
     let label = task.status.label();
     let repo = escape_html(&task.repo.to_string());
     let title = escape_html(&task.title);
     let retries = task.retry_count;
     let max_retries = thrum_core::task::MAX_RETRIES;
-    let exhausted = retries >= max_retries;
-    let timeline = render_inline_timeline(&task.status);
-
-    let is_failed = matches!(
-        task.status,
-        TaskStatus::Gate1Failed { .. }
-            | TaskStatus::Gate2Failed { .. }
-            | TaskStatus::Gate3Failed { .. }
-            | TaskStatus::Rejected { .. }
-    );
-
-    let retry_class = if exhausted && is_failed {
-        "retry-exhausted"
-    } else if retries > 0 {
-        "retry-warn"
-    } else {
-        ""
-    };
-
-    // Dependency indicators
-    let dep_info = if task.has_dependencies() {
-        let dep_ids: Vec<String> = task
-            .depends_on
-            .iter()
-            .map(|d| d.prerequisite.to_string())
-            .collect();
-        format!(
-            " <span class=\"badge badge-pending\" title=\"Depends on: {}\">dep:{}</span>",
-            dep_ids.join(", "),
-            task.depends_on.len()
-        )
-    } else {
-        String::new()
-    };
-
-    // Trust badge for tasks with trust assessment
-    let trust_badge = if let TaskStatus::AwaitingApproval { ref summary } = task.status {
-        if let Some(ref ta) = summary.trust_assessment {
-            let cls = risk_css_class(ta.overall_risk);
-            format!(
-                " <span class=\"badge-trust {cls}\">{}</span>",
-                ta.overall_risk
-            )
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    let batch_info = if let Some(ref barrier) = task.batch_barrier {
-        format!(
-            " <span class=\"badge badge-implementing\" title=\"Batch: {}\">B{}</span>",
-            escape_html(&barrier.name),
-            barrier.order
-        )
-    } else {
-        String::new()
-    };
 
     let badge_tip = escape_html(&status_tooltip_string(&task.status));
+
+    // Retry indicator suffix
+    let retry_info = if retries > 0 {
+        format!(" ({retries}/{max_retries})")
+    } else {
+        String::new()
+    };
+
     let _ = write!(
         buf,
-        "<tr id=\"task-row-{id}\" class=\"task-row\">\
-         <td class=\"task-id\">TASK-{id:04}</td>\
-         <td>{repo}</td>\
-         <td>{title}{dep_info}{batch_info}{trust_badge}</td>\
-         <td><span class=\"badge badge-{label}\" title=\"{badge_tip}\">{label}</span></td>\
-         <td><div class=\"timeline\">{timeline}</div></td>\
-         <td><span class=\"{retry_class}\" title=\"{retries} of {max_retries} retries used\">\
-         {retries}/{max_retries}</span></td>\
-         <td><div class=\"actions\">",
+        "<div id=\"task-row-{id}\" class=\"sidebar-task-item\" \
+         data-task-id=\"{id}\" onclick=\"selectTask({id})\">\
+         <span class=\"sidebar-task-id\">#{id:04}</span>\
+         <div class=\"sidebar-task-info\">\
+         <span class=\"sidebar-task-title\" title=\"{title}\">{title}</span>\
+         <span class=\"sidebar-task-meta\">\
+         <span>{repo}</span>\
+         <span class=\"badge sidebar-task-badge badge-{label}\" \
+         title=\"{badge_tip}\">{label}</span>{retry_info}\
+         </span>\
+         </div>\
+         </div>",
     );
-
-    // PR link for AwaitingCI and CIFailed tasks
-    match &task.status {
-        TaskStatus::AwaitingCI {
-            pr_number,
-            pr_url,
-            ci_attempts,
-            ..
-        } => {
-            let url = escape_html(pr_url);
-            let _ = write!(
-                buf,
-                "<a href=\"{url}\" target=\"_blank\" rel=\"noopener\" \
-                 class=\"btn btn-pr btn-sm\" \
-                 title=\"PR #{pr_number} (CI attempt {ci_attempts})\">\
-                 PR #{pr_number}</a>",
-            );
-        }
-        TaskStatus::CIFailed {
-            pr_number,
-            pr_url,
-            ci_attempts,
-            ..
-        } => {
-            let url = escape_html(pr_url);
-            let _ = write!(
-                buf,
-                "<a href=\"{url}\" target=\"_blank\" rel=\"noopener\" \
-                 class=\"btn btn-pr btn-sm\" \
-                 title=\"PR #{pr_number} (CI failed after {ci_attempts} attempts)\">\
-                 PR #{pr_number}</a>",
-            );
-        }
-        _ => {}
-    }
-
-    // Review link for AwaitingApproval tasks
-    if task.status.needs_human() {
-        let _ = write!(
-            buf,
-            "<a href=\"/dashboard/tasks/{id}/review\" class=\"btn btn-approve btn-sm\">Review</a>",
-        );
-    }
-
-    // Retry button for failed/rejected tasks.
-    // Uses onclick+fetch instead of hx-post because idiomorph morph cycles
-    // don't reliably call htmx.process() on new elements in this version.
-    if is_failed {
-        let _ = write!(
-            buf,
-            "<button class=\"btn btn-retry btn-sm\" \
-             onclick=\"retryTask({id}, this)\" \
-             title=\"Reset to pending and clear retry count\">\u{21bb} Retry</button>",
-        );
-    }
-
-    // Status dropdown — uses onchange+fetch (morph-safe)
-    let _ = write!(
-        buf,
-        "<select class=\"status-select\" name=\"status\" \
-         onchange=\"setTaskStatus({id}, this.value); this.selectedIndex=0;\">\
-         <option value=\"\" selected disabled>\u{2699}</option>\
-         <option value=\"pending\">Reset to Pending</option>\
-         <option value=\"approved\">Set Approved</option>\
-         <option value=\"merged\">Mark Merged</option>\
-         <option value=\"rejected\">Mark Rejected</option>\
-         </select>",
-    );
-
-    // Delete button — uses onclick+fetch (morph-safe)
-    let _ = write!(
-        buf,
-        "<button class=\"btn btn-reject btn-sm\" \
-         onclick=\"deleteTask({id}, this)\" \
-         title=\"Delete TASK-{id:04}\">\u{2715}</button>",
-    );
-
-    buf.push_str("</div></td></tr>");
 }
 
 /// GET /dashboard/partials/dependencies — dependency graph visualization

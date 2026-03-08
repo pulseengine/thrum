@@ -1242,13 +1242,12 @@ mod tests {
             .await
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("task-table"));
+        // Split-pane layout renders sidebar task items
+        assert!(html.contains("sidebar-task-item"));
         assert!(html.contains("loom"));
         assert!(html.contains("Test task"));
         assert!(html.contains("pending"));
-        // Unified dashboard includes timeline and expandable rows
-        assert!(html.contains("timeline"));
-        assert!(html.contains("task-row"));
+        assert!(html.contains("selectTask"));
     }
 
     #[tokio::test]
