@@ -739,9 +739,6 @@
     }
 
     function updateAgentCount() {
-        var count = Object.keys(agents).length;
-        var badge = document.getElementById('agent-count');
-        if (badge) badge.textContent = count > 0 ? count : '';
         updateAgentTabBadge();
     }
 
@@ -767,16 +764,25 @@
         }
     }
 
-    var COLLAPSE_DELAY_MS = 60000;
+    var COLLAPSE_DELAY_MS = 30000;
+    var REMOVE_DELAY_MS = 120000;
 
     function scheduleCollapse(agentId) {
         var a = agents[agentId];
         if (!a) return;
         if (a.collapse_timer) clearTimeout(a.collapse_timer);
+        // Collapse visually after 30s, remove entirely after 2min
         a.collapse_timer = setTimeout(function() {
             var cardId = 'agent-' + cssId(agentId);
             var card = document.getElementById(cardId);
             if (card) card.classList.add('agent-card-collapsed');
+            // Schedule full removal
+            setTimeout(function() {
+                var card = document.getElementById(cardId);
+                if (card) card.remove();
+                delete agents[agentId];
+                updateAgentTabBadge();
+            }, REMOVE_DELAY_MS - COLLAPSE_DELAY_MS);
         }, COLLAPSE_DELAY_MS);
     }
 
