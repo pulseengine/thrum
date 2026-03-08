@@ -80,6 +80,9 @@ pub struct PipelineContext {
     /// Per-repo cooldown tracker: prevents dispatching tasks to a repo
     /// that has recently experienced consecutive failures.
     pub repo_cooldowns: RepoCooldownTracker,
+    /// Directory for persisting JSONL session logs (OTel-compatible).
+    /// When set, every agent invocation writes a session log file here.
+    pub sessions_dir: Option<PathBuf>,
 }
 
 /// Tracks per-repo cooldown state to prevent rapid retry churn.
@@ -815,6 +818,8 @@ async fn run_agent_task(
                 ctx.subsample.as_ref(),
                 task,
                 work_dir.as_deref(),
+                ctx.sessions_dir.as_deref(),
+                Some(&ctx.db),
             )
             .await
         }
@@ -842,6 +847,8 @@ async fn run_agent_task(
                 ctx.subsample.as_ref(),
                 task,
                 work_dir.as_deref(),
+                ctx.sessions_dir.as_deref(),
+                Some(&ctx.db),
             )
             .await
         }
@@ -1217,6 +1224,8 @@ pub mod pipeline {
         review_budget_usd: f64,
         strategy: thrum_core::role::TimeoutRecoveryStrategy,
         original_result: &AiResponse,
+        sessions_dir: Option<&Path>,
+        db: Option<&redb::Database>,
     ) -> Result<String> {
         tracing::warn!(
             task_id = %task.id,
@@ -1268,11 +1277,13 @@ pub mod pipeline {
                 };
 
                 let retry_agent_id = AgentId::generate(&task.repo, &task.id);
-                let retry_result = crate::claude_code::invoke_streaming(
+                let retry_result = crate::claude_code::invoke_streaming_with_log(
                     &retry_config,
                     event_bus,
                     &retry_agent_id,
                     &task.id,
+                    sessions_dir,
+                    db,
                 )
                 .await?;
                 record_invocation_cost(
@@ -1366,6 +1377,8 @@ pub mod pipeline {
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
+        sessions_dir: Option<&Path>,
+        db: Option<&redb::Database>,
     ) -> Result<()> {
         let base_repo_config = repos_config
             .get(&task.repo)
@@ -1614,9 +1627,15 @@ pub mod pipeline {
 
         let agent_id = AgentId::generate(&task.repo, &task.id);
         let invoke_start = std::time::Instant::now();
-        let result =
-            crate::claude_code::invoke_streaming(&agent_config, event_bus, &agent_id, &task.id)
-                .await?;
+        let result = crate::claude_code::invoke_streaming_with_log(
+            &agent_config,
+            event_bus,
+            &agent_id,
+            &task.id,
+            sessions_dir,
+            db,
+        )
+        .await?;
         let invoke_elapsed = invoke_start.elapsed();
 
         // Store the session ID for potential future retries (timeout/failure recovery).
@@ -2136,11 +2155,13 @@ pub mod pipeline {
         };
 
         let review_agent_id = AgentId::generate(&task.repo, &task.id);
-        let review_result = crate::claude_code::invoke_streaming(
+        let review_result = crate::claude_code::invoke_streaming_with_log(
             &review_config,
             event_bus,
             &review_agent_id,
             &task.id,
+            sessions_dir,
+            db,
         )
         .await?;
 
@@ -2167,6 +2188,8 @@ pub mod pipeline {
                 review_budget_usd,
                 review_timeout_recovery,
                 &review_result,
+                sessions_dir,
+                db,
             )
             .await?
         } else {
@@ -2647,6 +2670,8 @@ pub mod pipeline {
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
+        sessions_dir: Option<&Path>,
+        db: Option<&redb::Database>,
     ) -> Result<()> {
         use thrum_core::convergence::RetryStrategy;
 
@@ -2818,6 +2843,8 @@ pub mod pipeline {
             subsample,
             task,
             work_dir,
+            sessions_dir,
+            db,
         )
         .await
     }
@@ -2842,6 +2869,8 @@ pub mod pipeline {
         subsample: Option<&SubsampleConfig>,
         mut task: Task,
         work_dir: Option<&Path>,
+        sessions_dir: Option<&Path>,
+        db: Option<&redb::Database>,
     ) -> Result<bool> {
         let checkpoint_store = CheckpointStore::new(task_store.db());
         let checkpoint = match checkpoint_store.get(&task.id)? {
@@ -2981,11 +3010,13 @@ pub mod pipeline {
             };
 
             let review_agent_id = AgentId::generate(&task.repo, &task.id);
-            let review_result = crate::claude_code::invoke_streaming(
+            let review_result = crate::claude_code::invoke_streaming_with_log(
                 &review_config,
                 event_bus,
                 &review_agent_id,
                 &task.id,
+                sessions_dir,
+                db,
             )
             .await?;
             record_invocation_cost(
@@ -3010,6 +3041,8 @@ pub mod pipeline {
                     review_budget_usd,
                     review_timeout_recovery,
                     &review_result,
+                    sessions_dir,
+                    db,
                 )
                 .await?
             } else {

@@ -91,6 +91,14 @@ pub fn dashboard_router() -> Router<Arc<ApiState>> {
             get(dependencies_partial),
         )
         .route("/dashboard/a2a/send", post(a2a_send_action))
+        .route(
+            "/dashboard/partials/task-sessions/{id}",
+            get(task_sessions_partial),
+        )
+        .route(
+            "/dashboard/partials/session-log/{id}/{filename}",
+            get(session_log_partial),
+        )
         // JSON API endpoints for surgical DOM updates (no full HTML round-trip)
         .route("/dashboard/api/status", get(status_json))
         .route("/dashboard/api/budget", get(budget_json))
@@ -1241,6 +1249,17 @@ async fn task_detail_partial(
         }
         html.push_str("</div></details></div>");
     }
+
+    // Session logs section — lazy-loaded via HTMX
+    let _ = write!(
+        html,
+        "<div style=\"margin-top:12px;\">\
+         <details hx-get=\"/dashboard/partials/task-sessions/{id}\" \
+         hx-trigger=\"toggle once\" hx-target=\"find .session-list\" hx-swap=\"innerHTML\">\
+         <summary style=\"cursor:pointer;font-weight:600;\">Session Logs</summary>\
+         <div class=\"session-list\" style=\"margin-top:8px;\"></div>\
+         </details></div>",
+    );
 
     html.push_str("</div>");
     Ok(Html(html))
@@ -2596,6 +2615,119 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+// ─── Session Log Partials ────────────────────────────────────────────────
+
+/// List session log files for a task (lazy-loaded into task detail).
+async fn task_sessions_partial(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+) -> Result<Html<String>, DashboardError> {
+    let db = state.db();
+    let store =
+        thrum_db::session_log_store::SessionLogStore::new(db, state.trace_dir.join("sessions"));
+    let sessions = store.list_sessions(&TaskId(id))?;
+
+    if sessions.is_empty() {
+        return Ok(Html(
+            "<div style=\"font-size:12px;color:var(--text-muted);\">No session logs recorded.</div>"
+                .into(),
+        ));
+    }
+
+    let mut html = String::with_capacity(512);
+    for filename in &sessions {
+        let label = filename.strip_suffix(".jsonl").unwrap_or(filename);
+        let _ = write!(
+            html,
+            "<div style=\"margin:4px 0;\">\
+             <a href=\"#\" style=\"font-family:monospace;font-size:12px;color:var(--accent);\" \
+             hx-get=\"/dashboard/partials/session-log/{id}/{filename}\" \
+             hx-target=\"#session-viewer-{id}\" \
+             hx-swap=\"innerHTML\">{label}</a></div>",
+        );
+    }
+    let _ = write!(
+        html,
+        "<div id=\"session-viewer-{id}\" style=\"margin-top:8px;\"></div>",
+    );
+
+    Ok(Html(html))
+}
+
+/// Render a session log file as an OTel-style event stream.
+async fn session_log_partial(
+    State(state): State<Arc<ApiState>>,
+    Path((id, filename)): Path<(i64, String)>,
+) -> Result<Html<String>, DashboardError> {
+    // Path traversal guard
+    let expected_prefix = format!("TASK-{:04}-", id);
+    if !filename.starts_with(&expected_prefix) || filename.contains("..") {
+        return Err(DashboardError("invalid session filename".into()));
+    }
+
+    let db = state.db();
+    let store =
+        thrum_db::session_log_store::SessionLogStore::new(db, state.trace_dir.join("sessions"));
+    let entries = store.read_session(&filename)?;
+
+    if entries.is_empty() {
+        return Ok(Html(
+            "<div style=\"font-size:12px;color:var(--text-muted);\">Empty session log.</div>"
+                .into(),
+        ));
+    }
+
+    let mut html = String::with_capacity(entries.len() * 200);
+    html.push_str(
+        "<div class=\"session-log\" style=\"font-family:monospace;font-size:11px;\
+         max-height:500px;overflow-y:auto;background:var(--bg-secondary);\
+         border-radius:4px;padding:8px;\">",
+    );
+
+    for entry in &entries {
+        let time = entry.timestamp.format("%H:%M:%S");
+        let sev = &entry.severity_text;
+        let evt = &entry.attributes.event_type;
+        let body = escape_html(&entry.body);
+
+        let color = match sev.as_str() {
+            "ERROR" => "#ef4444",
+            "WARN" => "#f59e0b",
+            _ => "var(--text-muted)",
+        };
+
+        let icon = match evt.as_str() {
+            "tool_call" => "&#x1f527;",      // wrench
+            "tool_result" => "&#x2705;",     // check
+            "text" => "&#x1f4ac;",           // speech bubble
+            "completed" => "&#x2728;",       // sparkles
+            "session_started" => "&#x25b6;", // play
+            _ => "&#x2022;",                 // bullet
+        };
+
+        let _ = write!(
+            html,
+            "<div style=\"padding:2px 0;border-bottom:1px solid var(--border-color);\">\
+             <span style=\"color:{color};\">{time}</span> \
+             {icon} <span style=\"color:var(--text-primary);\">{body}</span></div>",
+        );
+    }
+
+    // Show cost if the last entry has it
+    if let Some(last) = entries.last()
+        && let Some(cost) = last.attributes.cost_usd
+    {
+        let _ = write!(
+            html,
+            "<div style=\"padding:4px 0;font-weight:600;color:var(--accent);\">\
+             Total cost: ${cost:.4}</div>",
+        );
+    }
+
+    html.push_str("</div>");
+    Ok(Html(html))
 }
 
 // ─── Error Type ─────────────────────────────────────────────────────────

@@ -4,6 +4,7 @@ pub mod convergence_store;
 pub mod gate_store;
 pub mod memory_store;
 pub mod meta_store;
+pub mod session_log_store;
 pub mod session_store;
 pub mod task_store;
 pub mod trace_store;
@@ -29,6 +30,7 @@ pub fn open_db(path: &Path) -> Result<Database> {
         let _checkpoints = write_txn.open_table(checkpoint_store::CHECKPOINT_TABLE)?;
         let _sessions = write_txn.open_table(session_store::SESSION_TABLE)?;
         let _convergence = write_txn.open_table(convergence_store::CONVERGENCE_TABLE)?;
+        let _session_logs = write_txn.open_table(session_log_store::SESSION_LOG_INDEX)?;
     }
     write_txn.commit()?;
     Ok(db)

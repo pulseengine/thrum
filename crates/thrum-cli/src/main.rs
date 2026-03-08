@@ -737,6 +737,7 @@ async fn cmd_run_parallel(
         conflict_policy,
         process_tracker: process_tracker.clone(),
         repo_cooldowns: thrum_runner::parallel::RepoCooldownTracker::new(),
+        sessions_dir: Some(trace_dir.join("sessions")),
     });
 
     let config = EngineConfig {
@@ -841,6 +842,8 @@ async fn cmd_run(
                 subsample.as_ref(),
                 task,
                 None, // sequential mode: no worktree
+                None, // session logging only in parallel mode
+                None,
             )
             .await;
             if let Err(e) = result {
@@ -963,6 +966,8 @@ async fn cmd_run(
                         subsample.as_ref(),
                         task,
                         None,
+                        None, // session logging only in parallel mode
+                        None,
                     )
                     .await;
 
@@ -1023,6 +1028,8 @@ async fn cmd_run(
             subsample.as_ref(),
             task,
             None, // sequential mode: no worktree
+            None, // session logging only in parallel mode
+            None,
         )
         .await;
 

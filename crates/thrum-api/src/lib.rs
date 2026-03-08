@@ -132,6 +132,11 @@ pub fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/records", get(list_trace_records))
         .route("/api/v1/traces/matrix", get(trace_matrix))
+        .route("/api/v1/tasks/{id}/sessions", get(list_task_sessions))
+        .route(
+            "/api/v1/tasks/{id}/sessions/{filename}",
+            get(get_session_log),
+        )
         .route("/api/v1/sync", post(trigger_sync))
         // SSE event stream (kept for backwards compatibility)
         .route("/api/v1/events/stream", get(sse::event_stream))
@@ -947,6 +952,49 @@ async fn trigger_sync(
             branches_conflicted: None,
         })),
     }
+}
+
+// ─── Session Logs ──────────────────────────────────────────────────────
+
+/// GET /api/v1/tasks/{id}/sessions — list session log files for a task.
+async fn list_task_sessions(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<String>>, AppError> {
+    let db = state.db();
+    let sessions_dir = state.trace_dir.join("sessions");
+    let store = thrum_db::session_log_store::SessionLogStore::new(db, &sessions_dir);
+    let sessions = store.list_sessions(&TaskId(id))?;
+    Ok(Json(sessions))
+}
+
+/// GET /api/v1/tasks/{id}/sessions/{filename} — read a session log.
+async fn get_session_log(
+    State(state): State<Arc<ApiState>>,
+    Path((id, filename)): Path<(i64, String)>,
+) -> Result<Json<Vec<thrum_db::session_log_store::SessionLogEntry>>, AppError> {
+    // Validate the filename belongs to this task (prevent path traversal)
+    let expected_prefix = format!("TASK-{:04}-", id);
+    if !filename.starts_with(&expected_prefix) || filename.contains("..") {
+        return Err(AppError::not_found("session log not found"));
+    }
+
+    let sessions_dir = state.trace_dir.join("sessions");
+    let db = state.db();
+    let store = thrum_db::session_log_store::SessionLogStore::new(db, &sessions_dir);
+
+    let tail = axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(
+        &axum::http::Uri::default(),
+    )
+    .ok()
+    .and_then(|q| q.0.get("tail").and_then(|v| v.parse::<usize>().ok()));
+
+    let entries = if let Some(n) = tail {
+        store.tail_session(&filename, n)?
+    } else {
+        store.read_session(&filename)?
+    };
+    Ok(Json(entries))
 }
 
 #[cfg(test)]

@@ -389,21 +389,57 @@ pub async fn load_agent_prompt(agent_file: &Path, claude_md: Option<&Path>) -> R
 ///
 /// This bridges `spawn_agent()` into the existing `run_task_pipeline()` flow.
 /// As the pipeline is thinned, callers will switch to using `spawn_agent()` directly.
+///
+/// If `sessions_dir` is provided, the full agent stream is persisted as a JSONL
+/// file (OTel Log Data Model compatible) for later replay in the dashboard.
 pub async fn invoke_streaming(
     config: &AgentConfig,
     event_bus: &crate::event_bus::EventBus,
     agent_id: &thrum_core::agent::AgentId,
     task_id: &thrum_core::task::TaskId,
 ) -> Result<AiResponse> {
+    invoke_streaming_with_log(config, event_bus, agent_id, task_id, None, None).await
+}
+
+/// Like `invoke_streaming` but also persists the session log to disk.
+pub async fn invoke_streaming_with_log(
+    config: &AgentConfig,
+    event_bus: &crate::event_bus::EventBus,
+    agent_id: &thrum_core::agent::AgentId,
+    task_id: &thrum_core::task::TaskId,
+    sessions_dir: Option<&std::path::Path>,
+    db: Option<&redb::Database>,
+) -> Result<AiResponse> {
     let handle = spawn_agent(config).await?;
     let mut events = handle.events;
     let join = handle.join;
 
-    // Forward stream events to the event bus as AgentOutput events
+    // Create session log writer if sessions_dir is configured
+    let session_writer = sessions_dir.and_then(|dir| {
+        thrum_db::session_log_store::SessionLogWriter::new(dir, task_id, agent_id)
+            .map_err(|e| tracing::warn!("failed to create session log: {e}"))
+            .ok()
+    });
+
+    // Register session file in the DB index
+    if let (Some(writer), Some(db)) = (&session_writer, db) {
+        let store = thrum_db::session_log_store::SessionLogStore::new(db, sessions_dir.unwrap());
+        if let Err(e) = store.register(task_id, writer.filename()) {
+            tracing::warn!("failed to register session log: {e}");
+        }
+    }
+
+    // Forward stream events to the event bus as AgentOutput events,
+    // and simultaneously persist to the session log file.
     let bus = event_bus.clone();
     let aid = agent_id.clone();
     let tid = task_id.clone();
+    let tid_i64 = task_id.0;
+    let aid_str = agent_id.0.clone();
     let forwarder = tokio::spawn(async move {
+        // Move writer into the async task
+        let mut writer = session_writer;
+
         while let Some(event) = events.recv().await {
             match &event {
                 AgentEvent::ToolCall { tool, input } => {
@@ -414,12 +450,30 @@ pub async fn invoke_streaming(
                     } else {
                         tool.clone()
                     };
+                    let line = format!("[tool] {summary}");
                     bus.emit(thrum_core::event::EventKind::AgentOutput {
                         agent_id: aid.clone(),
                         task_id: tid.clone(),
                         stream: thrum_core::event::OutputStream::Stdout,
-                        line: format!("[tool] {summary}"),
+                        line: line.clone(),
                     });
+                    if let Some(ref mut w) = writer {
+                        let _ = w.write(&thrum_db::session_log_store::SessionLogEntry {
+                            timestamp: chrono::Utc::now(),
+                            severity_text: "INFO".into(),
+                            body: line,
+                            attributes: thrum_db::session_log_store::LogAttributes {
+                                task_id: tid_i64,
+                                agent_id: aid_str.clone(),
+                                stream: "stdout".into(),
+                                event_type: "tool_call".into(),
+                                tool_name: Some(tool.clone()),
+                                tool_summary: Some(summary),
+                                cost_usd: None,
+                                is_error: None,
+                            },
+                        });
+                    }
                 }
                 AgentEvent::Text { text } => {
                     bus.emit(thrum_core::event::EventKind::AgentOutput {
@@ -428,18 +482,95 @@ pub async fn invoke_streaming(
                         stream: thrum_core::event::OutputStream::Stdout,
                         line: text.clone(),
                     });
+                    if let Some(ref mut w) = writer {
+                        let _ = w.write(&thrum_db::session_log_store::SessionLogEntry {
+                            timestamp: chrono::Utc::now(),
+                            severity_text: "INFO".into(),
+                            body: text.clone(),
+                            attributes: thrum_db::session_log_store::LogAttributes {
+                                task_id: tid_i64,
+                                agent_id: aid_str.clone(),
+                                stream: "stdout".into(),
+                                event_type: "text".into(),
+                                tool_name: None,
+                                tool_summary: None,
+                                cost_usd: None,
+                                is_error: None,
+                            },
+                        });
+                    }
                 }
                 AgentEvent::ToolResult { tool, error } => {
                     if *error {
+                        let line = format!("[tool error] {tool}");
                         bus.emit(thrum_core::event::EventKind::AgentOutput {
                             agent_id: aid.clone(),
                             task_id: tid.clone(),
                             stream: thrum_core::event::OutputStream::Stderr,
-                            line: format!("[tool error] {tool}"),
+                            line: line.clone(),
+                        });
+                        if let Some(ref mut w) = writer {
+                            let _ = w.write(&thrum_db::session_log_store::SessionLogEntry {
+                                timestamp: chrono::Utc::now(),
+                                severity_text: "ERROR".into(),
+                                body: line,
+                                attributes: thrum_db::session_log_store::LogAttributes {
+                                    task_id: tid_i64,
+                                    agent_id: aid_str.clone(),
+                                    stream: "stderr".into(),
+                                    event_type: "tool_result".into(),
+                                    tool_name: Some(tool.clone()),
+                                    tool_summary: None,
+                                    cost_usd: None,
+                                    is_error: Some(true),
+                                },
+                            });
+                        }
+                    }
+                }
+                AgentEvent::Completed { result } => {
+                    if let Some(ref mut w) = writer {
+                        let _ = w.write(&thrum_db::session_log_store::SessionLogEntry {
+                            timestamp: chrono::Utc::now(),
+                            severity_text: if result.timed_out { "WARN" } else { "INFO" }.into(),
+                            body: format!(
+                                "completed: {} turns, {:.3}s, ${:.4}",
+                                result.num_turns,
+                                result.duration_ms as f64 / 1000.0,
+                                result.cost_usd,
+                            ),
+                            attributes: thrum_db::session_log_store::LogAttributes {
+                                task_id: tid_i64,
+                                agent_id: aid_str.clone(),
+                                stream: "stdout".into(),
+                                event_type: "completed".into(),
+                                tool_name: None,
+                                tool_summary: None,
+                                cost_usd: Some(result.cost_usd),
+                                is_error: if result.timed_out { Some(true) } else { None },
+                            },
                         });
                     }
                 }
-                _ => {}
+                AgentEvent::SessionStarted { session_id } => {
+                    if let Some(ref mut w) = writer {
+                        let _ = w.write(&thrum_db::session_log_store::SessionLogEntry {
+                            timestamp: chrono::Utc::now(),
+                            severity_text: "INFO".into(),
+                            body: format!("session started: {session_id}"),
+                            attributes: thrum_db::session_log_store::LogAttributes {
+                                task_id: tid_i64,
+                                agent_id: aid_str.clone(),
+                                stream: "stdout".into(),
+                                event_type: "session_started".into(),
+                                tool_name: None,
+                                tool_summary: None,
+                                cost_usd: None,
+                                is_error: None,
+                            },
+                        });
+                    }
+                }
             }
         }
     });
