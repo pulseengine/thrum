@@ -1620,7 +1620,7 @@ pub mod pipeline {
             model: "claude-opus-4-6".into(),
             resume_session_id: resume_sid,
             agent: None,
-            worktree: work_dir.is_some(),
+            worktree: false, // Thrum already provides worktree isolation
             permission_mode: "auto".into(),
             timeout_secs: 1200,
         };
