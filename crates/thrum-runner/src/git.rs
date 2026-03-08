@@ -282,10 +282,13 @@ impl GitRepo {
         branch: &str,
         base_dir: &Path,
     ) -> Result<crate::worktree::Worktree> {
-        let repo_path = self
-            .repo
-            .workdir()
-            .context("bare repository cannot create worktrees")?;
+        // workdir() returns None when core.bare=true (e.g. Claude Code worktrees
+        // set this flag). Fall back to repo path minus the .git suffix.
+        let repo_path = self.repo.workdir().unwrap_or_else(|| {
+            let p = self.repo.path();
+            // .git/ dir → parent is the working directory
+            p.parent().unwrap_or(p)
+        });
         crate::worktree::Worktree::create(repo_path, branch, base_dir)
     }
 
