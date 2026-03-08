@@ -2656,10 +2656,25 @@ async fn task_sessions_partial(
     Ok(Html(html))
 }
 
-/// Render a session log file as an OTel-style event stream.
+/// Query params for paginated session log viewing.
+#[derive(Deserialize)]
+struct SessionLogQuery {
+    /// Starting entry offset (default 0 = most recent page).
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Entries per page (default 50).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Default page size for session log viewer.
+const SESSION_PAGE_SIZE: usize = 50;
+
+/// Render a session log file as an OTel-style event stream with sliding window.
 async fn session_log_partial(
     State(state): State<Arc<ApiState>>,
     Path((id, filename)): Path<(i64, String)>,
+    axum::extract::Query(query): axum::extract::Query<SessionLogQuery>,
 ) -> Result<Html<String>, DashboardError> {
     // Path traversal guard
     let expected_prefix = format!("TASK-{:04}-", id);
@@ -2670,16 +2685,53 @@ async fn session_log_partial(
     let db = state.db();
     let store =
         thrum_db::session_log_store::SessionLogStore::new(db, state.trace_dir.join("sessions"));
-    let entries = store.read_session(&filename)?;
 
-    if entries.is_empty() {
+    let limit = query.limit.unwrap_or(SESSION_PAGE_SIZE);
+    let offset = query.offset.unwrap_or(0);
+    let (entries, total) = store.read_session_window(&filename, offset, limit)?;
+
+    if total == 0 {
         return Ok(Html(
             "<div style=\"font-size:12px;color:var(--text-muted);\">Empty session log.</div>"
                 .into(),
         ));
     }
 
-    let mut html = String::with_capacity(entries.len() * 200);
+    let end = (offset + entries.len()).min(total);
+
+    let mut html = String::with_capacity(entries.len() * 200 + 512);
+
+    // Navigation bar
+    let _ = write!(
+        html,
+        "<div style=\"display:flex;justify-content:space-between;align-items:center;\
+         font-size:11px;color:var(--text-muted);margin-bottom:4px;\">\
+         <span>Showing {start}\u{2013}{end} of {total} events</span>\
+         <span>",
+        start = offset + 1,
+    );
+
+    // Previous page button
+    if offset > 0 {
+        let prev_offset = offset.saturating_sub(limit);
+        let _ = write!(
+            html,
+            "<a href=\"#\" style=\"color:var(--accent);margin-right:8px;\" \
+             hx-get=\"/dashboard/partials/session-log/{id}/{filename}?offset={prev_offset}&limit={limit}\" \
+             hx-target=\"closest div\" hx-swap=\"outerHTML\">&larr; Newer</a>",
+        );
+    }
+    // Next page button
+    if end < total {
+        let _ = write!(
+            html,
+            "<a href=\"#\" style=\"color:var(--accent);\" \
+             hx-get=\"/dashboard/partials/session-log/{id}/{filename}?offset={end}&limit={limit}\" \
+             hx-target=\"closest div\" hx-swap=\"outerHTML\">Older &rarr;</a>",
+        );
+    }
+    html.push_str("</span></div>");
+
     html.push_str(
         "<div class=\"session-log\" style=\"font-family:monospace;font-size:11px;\
          max-height:500px;overflow-y:auto;background:var(--bg-secondary);\
@@ -2715,8 +2767,9 @@ async fn session_log_partial(
         );
     }
 
-    // Show cost if the last entry has it
-    if let Some(last) = entries.last()
+    // Show cost on the last page if the final entry has it
+    if end == total
+        && let Some(last) = entries.last()
         && let Some(cost) = last.attributes.cost_usd
     {
         let _ = write!(

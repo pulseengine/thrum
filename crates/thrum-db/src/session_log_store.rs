@@ -163,6 +163,22 @@ impl<'a> SessionLogStore<'a> {
         Ok(entries)
     }
 
+    /// Read a windowed slice of entries from a session log file.
+    ///
+    /// Returns `(entries, total_count)` so the caller can render pagination controls.
+    pub fn read_session_window(
+        &self,
+        filename: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<SessionLogEntry>, usize)> {
+        let all = self.read_session(filename)?;
+        let total = all.len();
+        let start = offset.min(total);
+        let end = (start + limit).min(total);
+        Ok((all[start..end].to_vec(), total))
+    }
+
     /// Read the last N entries from a session log file (for tail/follow).
     pub fn tail_session(&self, filename: &str, n: usize) -> Result<Vec<SessionLogEntry>> {
         let all = self.read_session(filename)?;

@@ -968,11 +968,25 @@ async fn list_task_sessions(
     Ok(Json(sessions))
 }
 
+/// Query params for session log windowed reading.
+#[derive(serde::Deserialize, Default)]
+struct SessionLogParams {
+    /// Return last N entries (tail mode).
+    tail: Option<usize>,
+    /// Starting entry offset for windowed reading.
+    offset: Option<usize>,
+    /// Max entries to return (default: all or tail count).
+    limit: Option<usize>,
+}
+
 /// GET /api/v1/tasks/{id}/sessions/{filename} — read a session log.
+///
+/// Supports `?tail=N` for last N entries, or `?offset=X&limit=Y` for windowed reading.
 async fn get_session_log(
     State(state): State<Arc<ApiState>>,
     Path((id, filename)): Path<(i64, String)>,
-) -> Result<Json<Vec<thrum_db::session_log_store::SessionLogEntry>>, AppError> {
+    axum::extract::Query(params): axum::extract::Query<SessionLogParams>,
+) -> Result<Json<serde_json::Value>, AppError> {
     // Validate the filename belongs to this task (prevent path traversal)
     let expected_prefix = format!("TASK-{:04}-", id);
     if !filename.starts_with(&expected_prefix) || filename.contains("..") {
@@ -983,18 +997,23 @@ async fn get_session_log(
     let db = state.db();
     let store = thrum_db::session_log_store::SessionLogStore::new(db, &sessions_dir);
 
-    let tail = axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(
-        &axum::http::Uri::default(),
-    )
-    .ok()
-    .and_then(|q| q.0.get("tail").and_then(|v| v.parse::<usize>().ok()));
-
-    let entries = if let Some(n) = tail {
-        store.tail_session(&filename, n)?
+    if let Some(n) = params.tail {
+        let entries = store.tail_session(&filename, n)?;
+        Ok(Json(serde_json::to_value(entries)?))
+    } else if params.offset.is_some() || params.limit.is_some() {
+        let offset = params.offset.unwrap_or(0);
+        let limit = params.limit.unwrap_or(50);
+        let (entries, total) = store.read_session_window(&filename, offset, limit)?;
+        Ok(Json(serde_json::json!({
+            "entries": entries,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+        })))
     } else {
-        store.read_session(&filename)?
-    };
-    Ok(Json(entries))
+        let entries = store.read_session(&filename)?;
+        Ok(Json(serde_json::to_value(entries)?))
+    }
 }
 
 #[cfg(test)]
