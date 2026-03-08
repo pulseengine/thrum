@@ -1,4 +1,4 @@
-/* Thrum Unified Dashboard — embedded CSS */
+/* Thrum Dashboard — Split-pane layout (GitHub Actions style) */
 
 :root {
     --bg: #0f1117;
@@ -13,6 +13,7 @@
     --red: #f87171;
     --amber: #fbbf24;
     --cyan: #22d3ee;
+    --sidebar-w: 340px;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -23,12 +24,305 @@ body {
     color: var(--text);
     line-height: 1.6;
     font-size: 14px;
+    height: 100vh;
+    overflow: hidden;
 }
 
-.container {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 24px 20px;
+/* ── Split Layout ─────────────────────────── */
+
+.layout {
+    display: flex;
+    height: 100vh;
+    width: 100%;
+}
+
+/* ── Sidebar ──────────────────────────────── */
+
+.sidebar {
+    width: var(--sidebar-w);
+    min-width: var(--sidebar-w);
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.sidebar-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.sidebar-header h1 {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--accent);
+    letter-spacing: 0.5px;
+}
+
+.sidebar-meta {
+    color: var(--text-muted);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+/* ── Sidebar Budget ──────────────────────── */
+
+.sidebar-budget {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+/* ── Sidebar Status ──────────────────────── */
+
+.sidebar-status {
+    padding: 0 16px 8px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+/* ── Sidebar Task List ───────────────────── */
+
+.sidebar-tasks {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+}
+
+.sidebar-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px 6px;
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+    z-index: 2;
+}
+
+.sidebar-section-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+}
+
+/* Sidebar task items (replaces table rows) */
+
+.sidebar-task-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 16px;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(46, 51, 69, 0.5);
+    transition: background 0.12s;
+    position: relative;
+}
+
+.sidebar-task-item:hover {
+    background: var(--surface-raised);
+}
+
+.sidebar-task-item.selected {
+    background: var(--surface-raised);
+    border-left: 3px solid var(--accent);
+    padding-left: 13px;
+}
+
+.sidebar-task-item.selected::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: var(--accent);
+}
+
+.sidebar-task-id {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-width: 56px;
+}
+
+.sidebar-task-info {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.sidebar-task-title {
+    font-size: 12px;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: block;
+}
+
+.sidebar-task-meta {
+    font-size: 10px;
+    color: var(--text-muted);
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-top: 1px;
+}
+
+.sidebar-task-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 8px;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    flex-shrink: 0;
+    text-transform: uppercase;
+}
+
+/* ── Main Content ─────────────────────────── */
+
+.main-content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-width: 0;
+}
+
+/* ── Tab Bar ──────────────────────────────── */
+
+.main-tabs {
+    display: flex;
+    gap: 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    flex-shrink: 0;
+    padding: 0 8px;
+}
+
+.main-tab {
+    padding: 10px 20px;
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color 0.15s, border-color 0.15s;
+    position: relative;
+}
+
+.main-tab:hover {
+    color: var(--text);
+}
+
+.main-tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+
+.tab-badge {
+    font-size: 10px;
+    background: var(--accent-dim);
+    color: var(--text);
+    padding: 0 6px;
+    border-radius: 8px;
+    margin-left: 4px;
+    font-weight: 600;
+}
+
+.tab-badge:empty {
+    display: none;
+}
+
+.tab-badge.has-active {
+    background: var(--cyan);
+    color: var(--bg);
+    animation: pulse 1.5s ease-in-out infinite;
+}
+
+/* ── Tab Panels ───────────────────────────── */
+
+.tab-panel {
+    display: none;
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 24px;
+}
+
+.tab-panel.active {
+    display: block;
+}
+
+/* ── Task Detail Panel ────────────────────── */
+
+.task-detail-panel {
+    min-height: 200px;
+}
+
+.empty-detail {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 60vh;
+    color: var(--text-muted);
+    gap: 8px;
+}
+
+.empty-detail-icon {
+    font-size: 48px;
+    opacity: 0.3;
+}
+
+.empty-detail-text {
+    font-size: 16px;
+    font-weight: 500;
+}
+
+.empty-detail-hint {
+    font-size: 12px;
+    opacity: 0.6;
+}
+
+.loading-detail {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 200px;
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+/* ── Main Sections ────────────────────────── */
+
+.main-section {
+    margin-bottom: 24px;
+}
+
+.main-section h3 {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    margin-bottom: 10px;
 }
 
 /* ── Header ────────────────────────────────── */
@@ -70,7 +364,6 @@ header .version {
     font-size: 11px;
     font-weight: 700;
     text-decoration: none;
-    margin-left: 4px;
 }
 
 .header-help-link:hover {
@@ -103,22 +396,19 @@ header .version {
 /* ── Budget Widget ────────────────────────── */
 
 .budget-widget {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 14px 20px;
-    margin-bottom: 16px;
+    background: transparent;
+    padding: 4px 0;
 }
 
 .budget-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 8px;
+    margin-bottom: 4px;
 }
 
 .budget-label {
-    font-size: 11px;
+    font-size: 10px;
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 1px;
@@ -126,27 +416,27 @@ header .version {
 }
 
 .budget-numbers {
-    font-size: 13px;
+    font-size: 12px;
     color: var(--text);
     font-variant-numeric: tabular-nums;
 }
 
 .budget-remaining {
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: 11px;
 }
 
 .budget-bar {
-    height: 6px;
-    background: var(--surface-raised);
-    border-radius: 3px;
+    height: 4px;
+    background: var(--bg);
+    border-radius: 2px;
     overflow: hidden;
 }
 
 .budget-bar-fill {
     height: 100%;
     background: var(--accent);
-    border-radius: 3px;
+    border-radius: 2px;
     transition: width 0.3s ease;
 }
 
@@ -158,35 +448,48 @@ header .version {
     background: var(--red);
 }
 
+.budget-controls {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-top: 6px;
+    font-size: 11px;
+}
+
+.budget-controls input[type="number"] {
+    width: 80px;
+}
+
 /* ── Status Counts ─────────────────────────── */
 
 .status-grid {
     display: flex;
-    gap: 12px;
+    gap: 6px;
     flex-wrap: wrap;
-    margin-bottom: 24px;
+    padding: 8px 0;
 }
 
 .status-card {
-    background: var(--surface);
+    background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 14px 20px;
-    min-width: 120px;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-width: 52px;
     text-align: center;
+    flex: 1;
 }
 
 .status-card .count {
-    font-size: 28px;
+    font-size: 18px;
     font-weight: 700;
 }
 
 .status-card .label {
-    font-size: 11px;
+    font-size: 9px;
     color: var(--text-muted);
     text-transform: uppercase;
-    letter-spacing: 1px;
-    margin-top: 2px;
+    letter-spacing: 0.5px;
+    margin-top: 0;
 }
 
 .status-card.pending .count     { color: var(--text-muted); }
@@ -227,17 +530,20 @@ header .version {
 }
 
 .section-badge {
-    font-size: 11px;
+    font-size: 10px;
     background: var(--accent-dim);
     color: var(--text);
-    padding: 1px 8px;
-    border-radius: 10px;
-    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 8px;
     letter-spacing: 0;
     text-transform: none;
 }
 
-/* ── Task Table ────────────────────────────── */
+.section-badge:empty {
+    display: none;
+}
+
+/* ── Task Table (still used in sidebar as list) ─ */
 
 .task-table {
     width: 100%;
@@ -312,12 +618,12 @@ header .version {
 }
 
 .task-detail {
-    padding: 16px 20px;
+    padding: 20px 24px;
     display: flex;
     flex-direction: column;
     gap: 14px;
     border-left: 3px solid var(--accent);
-    margin: 4px 0;
+    margin: 0;
 }
 
 .detail-section h4 {
@@ -618,6 +924,7 @@ header .version {
 .badge-pattern           { background: #1a2a1a; color: var(--green); }
 .badge-decision          { background: #1a2a3a; color: var(--cyan); }
 .badge-context           { background: #2a2a1a; color: var(--amber); }
+.badge-frozen            { background: #2a2d3a; color: var(--text-muted); border: 1px solid var(--text-muted); }
 
 /* ── Action Result Notifications ───────────── */
 
@@ -627,11 +934,11 @@ header .version {
 
 .action-result {
     position: relative;
-    padding: 10px 36px 10px 16px;
+    padding: 8px 30px 8px 12px;
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 500;
-    margin-bottom: 10px;
+    margin: 6px 16px;
     animation: fadeIn 0.2s ease-out;
 }
 
@@ -659,6 +966,8 @@ header .version {
     padding: 1px 4px;
     border-radius: 3px;
     font-size: 12px;
+}
+
 .action-dismiss {
     position: absolute;
     top: 50%;
@@ -796,13 +1105,14 @@ header .version {
 .bulk-bar {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    margin-bottom: 8px;
+    gap: 8px;
+    padding: 6px 12px;
+    margin: 6px 16px;
     background: var(--surface-raised);
     border: 1px solid var(--amber);
     border-radius: 6px;
-    font-size: 12px;
+    font-size: 11px;
+    flex-wrap: wrap;
 }
 
 .bulk-label {
@@ -812,7 +1122,7 @@ header .version {
 
 .bulk-check {
     color: var(--text);
-    font-size: 12px;
+    font-size: 11px;
     cursor: pointer;
 }
 
@@ -896,7 +1206,7 @@ header .version {
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 8px;
-    max-height: 160px;
+    max-height: 200px;
     overflow-y: auto;
     font-size: 11px;
     line-height: 1.5;
@@ -994,6 +1304,19 @@ header .version {
     overflow-y: auto;
 }
 
+.memory-controls {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+}
+
+.inline-form {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+}
+
 /* ── Activity Log ──────────────────────────── */
 
 .activity-log {
@@ -1001,7 +1324,7 @@ header .version {
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 14px;
-    max-height: 300px;
+    max-height: 400px;
     overflow-y: auto;
     font-size: 12px;
 }
@@ -1011,7 +1334,7 @@ header .version {
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 14px;
-    max-height: 300px;
+    max-height: 400px;
     overflow-y: auto;
     font-size: 12px;
     margin-top: 8px;
@@ -1022,7 +1345,7 @@ header .version {
 }
 
 .log-entry {
-    padding: 4px 0;
+    padding: 3px 0;
     border-bottom: 1px solid var(--border);
     display: flex;
     gap: 12px;
@@ -1195,6 +1518,55 @@ header .version {
     color: var(--bg);
 }
 
+/* ── Pipeline Legend ──────────────────────── */
+
+.pipeline-legend {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 16px;
+}
+
+.pipeline-legend summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-weight: 600;
+}
+
+.legend-content {
+    margin-top: 10px;
+}
+
+.legend-flow {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+.flow-arrow {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+.legend-colors {
+    display: flex;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+    align-items: center;
+}
+
+.legend-help-link {
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 11px;
+    margin-left: auto;
+}
+
 /* ── Scrollbar ─────────────────────────────── */
 
 ::-webkit-scrollbar {
@@ -1360,4 +1732,17 @@ header .version {
 .trust-file-table td {
     padding: 4px 10px;
     border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+/* ── Agent Card Collapsed ─────────────────── */
+
+.agent-card-collapsed {
+    opacity: 0.5;
+    max-height: 60px;
+    overflow: hidden;
+    transition: opacity 0.3s, max-height 0.3s;
+}
+
+.agent-card-collapsed:hover {
+    opacity: 0.8;
 }

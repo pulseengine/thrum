@@ -334,19 +334,95 @@ or links. You'd see the full Claude Code UI per agent.
 
 ---
 
-## Line Count Projection
+## Ultra-Thin Variant: Agent Teams
 
-| Component | Current | After |
-|-----------|---------|-------|
-| thrum-core | 13,977 | ~1,500 (task, gate, budget, event, repo config) |
-| thrum-db | 4,130 | ~1,200 (task_store, gate_store, budget_store, trace_store) |
-| thrum-runner | 11,321 | ~1,200 (claude integration, git merge, gate execution) |
-| thrum-api | 6,904 | ~1,800 (dashboard with live streaming, REST, SSE) |
-| thrum-cli | 4,008 | ~400 (run, task, status) |
-| **Total** | **40,340** | **~6,100** |
+Claude Code's agent teams (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`) combine
+tmux + worktree isolation to run multiple agents concurrently. Each teammate
+gets its own tmux pane, its own git worktree, and coordination via hooks
+(`TeammateIdle`, `TaskCompleted`).
 
-**85% reduction.** And the remaining code does only what Claude Code cannot:
-enforced gates, durable queue, multi-repo integration, human approval.
+This means Thrum's parallel dispatch engine (`parallel.rs` at ~3,935 lines)
+can be replaced by a **task feeder** that:
+1. Pops tasks from the durable queue
+2. Invokes `claude -p --output-format stream-json --worktree` per task
+3. Parses the stream for visibility
+4. Runs deterministic gates after agent completion
+5. Feeds approval results back
+
+Both Thrum and agent teams are experimental — no reason to avoid the leaner
+path. If agent teams stabilize (expected soon), Thrum can optionally delegate
+concurrency entirely. Until then, Thrum manages its own tokio-spawned agents
+using the same `claude -p` invocation.
+
+### Line Count Projection (Ultra-Thin)
+
+| Component | Original | Current | Thin | Ultra-Thin |
+|-----------|----------|---------|------|------------|
+| thrum-core | 13,977 | 13,859 | ~1,500 | ~1,200 |
+| thrum-db | 4,130 | 2,647 | ~1,200 | ~800 |
+| thrum-runner | 11,321 | 10,301 | ~1,200 | ~600 |
+| thrum-api | 6,904 | 6,848 | ~1,800 | ~1,200 |
+| thrum-cli | 4,008 | 3,879 | ~400 | ~300 |
+| **Total** | **40,340** | **39,202** | **~6,100** | **~4,100** |
+
+---
+
+## Execution Progress
+
+The migration happens by **rewriting the core**, then **deleting** what becomes
+unreferenced. Not the reverse — removing modules first would break compilation.
+
+### Step 1: ✅ New `claude_code.rs` integration (DONE)
+
+Created `crates/thrum-runner/src/claude_code.rs` (~390 lines) with:
+- `AgentConfig`, `AgentEvent`, `AgentResult`, `AgentHandle`, `AiResponse` types
+- `spawn_agent()`: invokes `claude -p` with `--output-format stream-json`,
+  parses NDJSON, streams typed events via mpsc channel
+- `invoke_streaming()`: bridge that returns `AiResponse` for pipeline compat
+- `load_agent_prompt()`: reads agent .md files, replaces `{{CLAUDE_MD}}`
+- `health_check()`: runs `claude --version`
+
+### Step 2: ✅ Delete old backend stack (DONE)
+
+Deleted 5 modules (1,578 lines):
+- `backend.rs` (618 LOC) — AiBackend trait, BackendRegistry, AiRequest
+- `claude.rs` (385 LOC) — Claude CLI wrapper via subprocess
+- `anthropic.rs` (193 LOC) — Anthropic Messages API
+- `openai_compat.rs` (191 LOC) — OpenAI/Mistral/custom providers
+- `cli_agent.rs` (191 LOC) — generic CLI agent wrapper
+
+Also migrated `ci.rs::dispatch_ci_fixer()` and `main.rs::invoke_planner()`
+to use `claude_code::invoke_streaming()`. Removed unused `async-openai` and
+`reqwest` dependencies.
+
+**Current LOC**: 39,202 (down from 40,340 — net -1,138)
+
+### Step 3: Simplify deeply-integrated modules (IN PROGRESS)
+
+Analysis revealed most thrum-core modules are deeply woven into the pipeline:
+- `spec.rs`, `verification.rs`, `convergence.rs`, `harness.rs` → used by
+  gate execution and task state
+- `trust.rs`, `traceability.rs`, `memory.rs` → used by task, API, dashboard
+- `telemetry.rs`, `a2a.rs` → used by CLI, API
+- `subsample.rs` → used by gate.rs
+
+Only `consistency.rs` and `safety.rs` are truly isolated (CLI-only). Mass
+deletion would require cascading changes across all crates.
+
+**Next actions**:
+1. Simplify `parallel.rs` — remove sandbox profile creation, observer mode,
+   and watcher setup that are no longer needed in the thin architecture
+2. Remove `consistency.rs` and `safety.rs` with their CLI commands
+3. Simplify `shutdown.rs` — the old ProcessTracker was designed for managing
+   ClaudeCliBackend subprocesses; now it just needs startup recovery
+4. Make `a2a.rs`, `sphinx_needs.rs`, `harness.rs` optional (feature-gated)
+
+### Step 4: Simplify what remains (TODO)
+
+- `event.rs`: 1,251 → ~100 lines (5 events)
+- `gate.rs`: 1,415 → ~400 lines (just run commands)
+- `dashboard.rs`: 2,620 → ~800 lines (task list, approval, live stream)
+- `main.rs`: 2,533 → ~300 lines (run, task, status)
 
 ---
 
@@ -359,7 +435,7 @@ enforced gates, durable queue, multi-repo integration, human approval.
    bugs (empty-branch false positive, stuck integrating, merge conflicts)
 3. **Free upgrades**: Every Claude Code release improves your agents —
    memory, plugins, better prompting, performance
-4. **Less maintenance**: 85% less code = 85% fewer bugs to fix
+4. **Less maintenance**: 90% less code = 90% fewer bugs to fix
 5. **Plugin ecosystem**: Use `/code-review`, `/feature-dev`, `security-guidance`
    hooks — all free
 6. **Budget accuracy**: `total_cost_usd` from stream-json is the real cost,

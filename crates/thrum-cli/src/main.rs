@@ -1,5 +1,3 @@
-mod watch;
-
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -8,20 +6,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thrum_core::budget::BudgetTracker;
-use thrum_core::consistency::check_consistency;
 use thrum_core::gate::{run_gate, run_integration_gate};
 use thrum_core::repo::ReposConfig;
 use thrum_core::spec::Spec;
-use thrum_core::sphinx_needs::{NeedsJson, trace_record_to_needs};
 use thrum_core::task::{GateLevel, RepoName, Task, TaskId, TaskStatus};
 use thrum_core::telemetry::{TelemetryConfig, TraceFilter, TraceReader, init_telemetry};
 use thrum_db::budget_store::BudgetStore;
 use thrum_db::gate_store::GateStore;
 use thrum_db::meta_store::MetaStore;
 use thrum_db::task_store::TaskStore;
-use thrum_db::trace_store::TraceStore;
-use thrum_runner::backend::{AiRequest, BackendRegistry};
-use thrum_runner::claude::{ClaudeCliBackend, load_agent_prompt};
 use thrum_runner::parallel::{EngineConfig, PipelineContext};
 use tokio_util::sync::CancellationToken;
 
@@ -114,22 +107,13 @@ enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
-    /// Show dashboard: tasks, consistency, budget.
+    /// Show dashboard: tasks, budget.
     Status,
-    /// Run cross-repo consistency checker.
-    Check,
-    /// Export traceability data.
-    Trace {
-        #[command(subcommand)]
-        action: TraceAction,
-    },
     /// View locally stored OpenTelemetry traces.
     Traces {
         #[command(subcommand)]
         action: TracesAction,
     },
-    /// Show tool safety classification (TCL, ASIL, SOUP).
-    Safety,
     /// Build release artifacts.
     Release {
         /// Dry run (don't actually create release).
@@ -151,13 +135,6 @@ enum Commands {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
-    },
-    /// Live TUI dashboard showing agent activity.
-    Watch,
-    /// Inspect and manage harness improvement loop.
-    Harness {
-        #[command(subcommand)]
-        action: HarnessAction,
     },
 }
 
@@ -181,25 +158,6 @@ enum TracesAction {
         #[arg(long, default_value = "100")]
         limit: usize,
     },
-}
-
-#[derive(Subcommand)]
-enum TraceAction {
-    /// Export traceability as sphinx-needs JSON (needs.json).
-    Export {
-        #[arg(long, default_value = "docs/needs.json")]
-        output: PathBuf,
-        #[arg(long, default_value = "0.1.0")]
-        version: String,
-    },
-    /// Generate RST traceability page for a tool.
-    Rst {
-        tool: String,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
-    /// Show traceability gaps (requirements without tests/proofs).
-    Gaps,
 }
 
 #[derive(Subcommand)]
@@ -233,53 +191,6 @@ enum MemoryAction {
 }
 
 #[derive(Subcommand)]
-enum HarnessAction {
-    /// List harness gaps (unresolved by default).
-    Gaps {
-        /// Show all gaps including resolved ones.
-        #[arg(long)]
-        all: bool,
-        /// Filter by repo.
-        #[arg(long)]
-        repo: Option<String>,
-    },
-    /// Show harness effectiveness metrics.
-    Metrics,
-    /// Show a specific harness gap by ID.
-    Show { id: String },
-    /// Record a harness gap manually.
-    AddGap {
-        /// Description of what's missing.
-        #[arg(long)]
-        description: String,
-        /// Suggested check to add.
-        #[arg(long)]
-        check: String,
-        /// Repo this applies to (optional).
-        #[arg(long)]
-        repo: Option<String>,
-    },
-    /// Resolve a harness gap (mark as fixed).
-    Resolve { id: String },
-    /// Create a task to fix a harness gap.
-    CreateTask {
-        /// Harness gap ID.
-        id: String,
-        /// Repo to create the task in.
-        #[arg(long)]
-        repo: String,
-    },
-    /// Run harness self-test (verify gates catch known-bad mutations).
-    SelfTest {
-        /// Repo to test against.
-        #[arg(long)]
-        repo: String,
-    },
-    /// Show the latest self-test results.
-    SelfTestResults,
-}
-
-#[derive(Subcommand)]
 enum TaskAction {
     /// Add a new task to the queue.
     Add {
@@ -305,16 +216,10 @@ enum TaskAction {
     /// Approve a task awaiting checkpoint review.
     Approve { id: i64 },
     /// Reject a task with feedback.
-    ///
-    /// Use --gap-check to describe what check would have caught the issue.
-    /// This records a harness gap for systematic improvement.
     Reject {
         id: i64,
         #[arg(long)]
         feedback: String,
-        /// What check would have caught this? Records a harness gap.
-        #[arg(long)]
-        gap_check: Option<String>,
     },
     /// Show detailed info about a task.
     Show { id: i64 },
@@ -425,17 +330,11 @@ async fn main() -> Result<()> {
             let db = open_db()?;
             cmd_memory(&db, action)
         }
-        Commands::Trace { action } => {
-            let db = open_db()?;
-            cmd_trace(&db, action)
-        }
         Commands::Traces { action } => cmd_traces(&cli.trace_dir, action),
-        Commands::Safety => cmd_safety(),
         Commands::Status => {
             let db = open_db()?;
-            cmd_status(&db, &cli.config)
+            cmd_status(&db)
         }
-        Commands::Check => cmd_check(&cli.config),
         Commands::Release { dry_run, tag } => {
             let db = open_db()?;
             let repos_config = ReposConfig::load(&cli.config)?;
@@ -449,73 +348,9 @@ async fn main() -> Result<()> {
             )?);
             thrum_api::serve(state, &bind).await
         }
-        Commands::Harness { action } => {
-            let db = open_db()?;
-            cmd_harness(&db, action)
-        }
         Commands::Changelog => {
             cmd_changelog();
             Ok(())
-        }
-        Commands::Watch => {
-            let db = open_db()?;
-            let repos_config = ReposConfig::load(&cli.config)?;
-            let pipeline = PipelineConfig::load(&cli.pipeline)?;
-            let registry = build_registry(&pipeline, None)?;
-
-            let roles_config = if pipeline.roles.is_empty() {
-                thrum_core::role::RolesConfig::default()
-            } else {
-                thrum_core::role::RolesConfig {
-                    roles: pipeline.roles,
-                }
-            };
-
-            let budget_tracker = {
-                let budget_store = BudgetStore::new(&db);
-                match budget_store.load()? {
-                    Some(mut existing) => {
-                        existing.ceiling_usd = pipeline.budget.ceiling_usd;
-                        existing
-                    }
-                    None => BudgetTracker::new(pipeline.budget.ceiling_usd),
-                }
-            };
-            let budget = Arc::new(tokio::sync::Mutex::new(budget_tracker));
-
-            let shared_db = Arc::new(db);
-            let event_bus = thrum_runner::event_bus::EventBus::new();
-            let conflict_policy = thrum_core::coordination::ConflictPolicy::default();
-            let coordination = thrum_runner::coordination_hub::CoordinationHub::new(
-                event_bus.clone(),
-                conflict_policy,
-            );
-
-            let ctx = Arc::new(PipelineContext {
-                db: shared_db,
-                repos_config: Arc::new(repos_config),
-                agents_dir: cli.agents_dir.clone(),
-                registry: Arc::new(registry),
-                session_budget_usd: None,
-                budget,
-                roles: Some(Arc::new(roles_config)),
-                sandbox_config: pipeline.sandbox,
-                event_bus,
-                integration_steps: pipeline
-                    .gates
-                    .integration
-                    .as_ref()
-                    .map(|g| g.steps.clone())
-                    .unwrap_or_default(),
-                subsample: pipeline.subsample,
-                worktrees_dir: pipeline.engine.worktrees_dir,
-                coordination,
-                conflict_policy,
-                process_tracker: thrum_runner::shutdown::ProcessTracker::new(),
-                repo_cooldowns: thrum_runner::parallel::RepoCooldownTracker::new(),
-            });
-
-            watch::run_watch_tui(ctx).await
         }
     }
 }
@@ -664,47 +499,6 @@ impl PipelineConfig {
 
 // ─── Autonomous Loop ─────────────────────────────────────────────────────
 
-/// Build a backend registry from pipeline config.
-///
-/// If `[[backends]]` are configured, uses config-driven registration.
-/// Otherwise falls back to hardcoded defaults (Claude CLI + Anthropic API).
-fn build_registry(
-    pipeline: &PipelineConfig,
-    process_tracker: Option<thrum_runner::shutdown::ProcessTracker>,
-) -> Result<BackendRegistry> {
-    let default_cwd = std::env::current_dir()?;
-
-    let registry = if !pipeline.backends.is_empty() {
-        // Config-driven: any coding agent can be plugged in via pipeline.toml
-        thrum_runner::backend::build_registry_from_config_tracked(
-            &pipeline.backends,
-            &default_cwd,
-            process_tracker,
-        )?
-    } else {
-        // Fallback: hardcoded Claude + Anthropic API (backward compatible)
-        let mut registry = BackendRegistry::new();
-        let mut claude = ClaudeCliBackend::new(default_cwd);
-        if let Some(tracker) = process_tracker {
-            claude.process_tracker = Some(tracker);
-        }
-        registry.register(Box::new(claude));
-        if let Ok(backend) =
-            thrum_runner::anthropic::AnthropicApiBackend::from_env("claude-sonnet-4-5-20250929")
-        {
-            registry.register(Box::new(backend));
-        }
-        registry
-    };
-
-    tracing::info!(
-        backends = ?registry.list().iter().map(|(n, c, m)| format!("{n} ({c:?}, {m})")).collect::<Vec<_>>(),
-        "initialized backend registry"
-    );
-
-    Ok(registry)
-}
-
 /// Check all managed repos for advancement beyond what Thrum last saw.
 ///
 /// Also checks if the Thrum binary itself has been upgraded since the last
@@ -826,7 +620,6 @@ async fn cmd_run_parallel(
 
     // Create the process tracker for graceful shutdown of agent subprocesses.
     let process_tracker = thrum_runner::shutdown::ProcessTracker::new();
-    let registry = build_registry(&pipeline, Some(process_tracker.clone()))?;
     let shared_db = Arc::new(thrum_db::open_db(db_path)?);
 
     // Check if any repos have advanced since last Thrum run
@@ -927,7 +720,6 @@ async fn cmd_run_parallel(
         db: shared_db.clone(),
         repos_config: Arc::new(repos_config),
         agents_dir: agents_dir.to_path_buf(),
-        registry: Arc::new(registry),
         session_budget_usd: None,
         budget: budget.clone(),
         roles: Some(Arc::new(roles_config)),
@@ -945,6 +737,7 @@ async fn cmd_run_parallel(
         conflict_policy,
         process_tracker: process_tracker.clone(),
         repo_cooldowns: thrum_runner::parallel::RepoCooldownTracker::new(),
+        sessions_dir: Some(trace_dir.join("sessions")),
     });
 
     let config = EngineConfig {
@@ -998,7 +791,6 @@ async fn cmd_run(
     check_repos_advanced(db, repos_config);
 
     let pipeline = PipelineConfig::load(pipeline_config)?;
-    let registry = build_registry(&pipeline, None)?;
     let integration_steps = pipeline
         .gates
         .integration
@@ -1045,13 +837,13 @@ async fn cmd_run(
                 &gate_store,
                 repos_config,
                 agents_dir,
-                &registry,
                 &event_bus,
                 &budget,
                 subsample.as_ref(),
                 task,
                 None, // sequential mode: no worktree
-                None, // no sandbox in sequential mode
+                None, // session logging only in parallel mode
+                None,
             )
             .await;
             if let Err(e) = result {
@@ -1113,9 +905,7 @@ async fn cmd_run(
                     &event_bus,
                     &repo_path,
                     agents_dir,
-                    &registry,
                     None,
-                    &std::path::PathBuf::from("worktrees"),
                     ci_task,
                 )
                 .await;
@@ -1170,12 +960,13 @@ async fn cmd_run(
                         &gate_store,
                         repos_config,
                         agents_dir,
-                        &registry,
                         None,
                         &event_bus,
                         &budget,
                         subsample.as_ref(),
                         task,
+                        None,
+                        None, // session logging only in parallel mode
                         None,
                     )
                     .await;
@@ -1206,14 +997,7 @@ async fn cmd_run(
             None => {
                 // Phase D: No pending tasks — invoke planner if queue empty
                 tracing::info!("no pending tasks, invoking planner");
-                let planned = invoke_planner(
-                    &task_store,
-                    repos_config,
-                    agents_dir,
-                    &registry,
-                    repo_filter.as_ref(),
-                )
-                .await;
+                let planned = invoke_planner(&task_store, agents_dir, repo_filter.as_ref()).await;
                 match planned {
                     Ok(count) if count > 0 => {
                         tracing::info!(count, "planner created new tasks");
@@ -1238,14 +1022,14 @@ async fn cmd_run(
             &gate_store,
             repos_config,
             agents_dir,
-            &registry,
             None,
             &event_bus,
             &budget,
             subsample.as_ref(),
             task,
             None, // sequential mode: no worktree
-            None, // no sandbox in sequential mode
+            None, // session logging only in parallel mode
+            None,
         )
         .await;
 
@@ -1281,18 +1065,11 @@ async fn cmd_run(
 /// Invoke the planner agent to auto-generate tasks.
 async fn invoke_planner(
     task_store: &TaskStore<'_>,
-    repos_config: &ReposConfig,
     agents_dir: &Path,
-    registry: &BackendRegistry,
     repo_filter: Option<&RepoName>,
 ) -> Result<usize> {
-    let planner = registry
-        .chat()
-        .or_else(|| registry.agent())
-        .context("no backend available for planning")?;
-
     let planner_prompt_file = agents_dir.join("planner.md");
-    let system_prompt = load_agent_prompt(&planner_prompt_file, None)
+    let system_prompt = thrum_runner::claude_code::load_agent_prompt(&planner_prompt_file, None)
         .await
         .unwrap_or_default();
 
@@ -1315,29 +1092,33 @@ async fn invoke_planner(
         context.push('\n');
     }
 
-    // Run consistency check for context
-    let mut repo_paths: HashMap<RepoName, &std::path::Path> = HashMap::new();
-    for repo in &repos_config.repo {
-        repo_paths.insert(repo.name.clone(), &repo.path);
-    }
-    if let Ok(report) = check_consistency(&repo_paths)
-        && !report.issues.is_empty()
-    {
-        context.push_str("## Consistency Issues\n\n");
-        for issue in &report.issues {
-            context.push_str(&format!("- {issue}\n"));
-        }
-        context.push('\n');
-    }
-
     if let Some(filter) = repo_filter {
         context.push_str(&format!("\nFocus on repo: {filter}\n"));
     }
 
     context.push_str("\nGenerate a JSON array of tasks. Respond with ONLY the JSON array.\n");
 
-    let request = AiRequest::new(&context).with_system(system_prompt);
-    let result = planner.invoke(&request).await?;
+    let full_prompt = format!("{system_prompt}\n\n{context}");
+    let cwd = std::env::current_dir()?;
+    let event_bus = thrum_runner::event_bus::EventBus::new();
+
+    let agent_config = thrum_runner::claude_code::AgentConfig {
+        prompt: full_prompt,
+        cwd,
+        max_budget_usd: 1.0,
+        model: "claude-opus-4-6".into(),
+        resume_session_id: None,
+        agent: None,
+        worktree: false,
+        permission_mode: "auto".into(),
+        timeout_secs: 300,
+    };
+
+    let agent_id = thrum_core::agent::AgentId("planner".into());
+    let task_id = thrum_core::task::TaskId(0);
+    let result =
+        thrum_runner::claude_code::invoke_streaming(&agent_config, &event_bus, &agent_id, &task_id)
+            .await?;
 
     // Parse JSON array of tasks from planner output
     let tasks: Vec<PlannerTask> = match serde_json::from_str(&result.content) {
@@ -1435,7 +1216,6 @@ async fn cmd_release(
         println!("\nWould generate artifacts:");
         println!("  - verification-report.json (gate results)");
         println!("  - test-report.json");
-        println!("  - traceability-matrix.csv");
         println!("  - checksums.sha256");
 
         // Show gate status for each repo
@@ -1518,22 +1298,7 @@ async fn cmd_release(
     std::fs::write(&report_path, serde_json::to_string_pretty(&verification)?)?;
     println!("\nWrote {}", report_path.display());
 
-    // Step 5: Traceability matrix export
-    let trace_store = TraceStore::new(db);
-    let task_store = TaskStore::new(db);
-    let mut needs_json = NeedsJson::new("Thrum", &tag);
-    for task in task_store.list(None, None)? {
-        for record in trace_store.get_for_task(task.id.0)? {
-            for need in trace_record_to_needs(&record) {
-                needs_json.add(need);
-            }
-        }
-    }
-    let trace_path = release_dir.join("traceability.json");
-    std::fs::write(&trace_path, needs_json.to_json()?)?;
-    println!("Wrote {}", trace_path.display());
-
-    // Step 6: Checksums
+    // Step 5: Checksums
     let mut checksums = String::new();
     for entry in std::fs::read_dir(&release_dir)? {
         let entry = entry?;
@@ -1727,38 +1492,10 @@ fn cmd_task(db: &redb::Database, action: TaskAction, trace_dir: &Path) -> Result
             store.update(&task)?;
             println!("Approved {}: {}", task.id, task.title);
         }
-        TaskAction::Reject {
-            id,
-            feedback,
-            gap_check,
-        } => {
+        TaskAction::Reject { id, feedback, .. } => {
             let mut task = store
                 .get(&TaskId(id))?
                 .context(format!("task {id} not found"))?;
-
-            // Record harness gap if the user specified what check would have caught this
-            if let Some(ref check) = gap_check {
-                use thrum_core::harness::HarnessGap;
-                use thrum_db::harness_store::HarnessStore;
-
-                let harness_store = HarnessStore::new(db);
-                let gap = HarnessGap::from_rejection(
-                    task.id.clone(),
-                    Some(task.repo.clone()),
-                    feedback.clone(),
-                    check.clone(),
-                );
-                harness_store.store_gap(&gap)?;
-                println!(
-                    "Recorded harness gap: {} (suggested check: {})",
-                    gap.id, check
-                );
-            } else {
-                println!("Tip: Use --gap-check to record what check would have caught this issue.");
-                println!(
-                    "  Example: thrum task reject {id} --feedback '...' --gap-check 'Add property test for X'"
-                );
-            }
 
             task.status = TaskStatus::Rejected {
                 feedback: feedback.clone(),
@@ -2091,256 +1828,7 @@ fn cmd_memory(db: &redb::Database, action: MemoryAction) -> Result<()> {
     Ok(())
 }
 
-fn cmd_harness(db: &redb::Database, action: HarnessAction) -> Result<()> {
-    use thrum_core::harness::{self, HarnessGap, HarnessMetrics, SelfTestSummary};
-    use thrum_db::harness_store::HarnessStore;
-
-    let store = HarnessStore::new(db);
-
-    match action {
-        HarnessAction::Gaps { all, repo } => {
-            let repo_filter = repo.map(RepoName::new);
-            let gaps = if all {
-                store.list_gaps(repo_filter.as_ref())?
-            } else {
-                store.list_unresolved_gaps(repo_filter.as_ref())?
-            };
-
-            if gaps.is_empty() {
-                println!("No harness gaps found.");
-            } else {
-                println!("=== Harness Gaps ===\n");
-                println!(
-                    "{:<30} {:<10} {:<10} {:<8} DESCRIPTION",
-                    "ID", "REPO", "RESOLVED", "TASK"
-                );
-                println!("{}", "-".repeat(90));
-                for gap in &gaps {
-                    let repo_str = gap
-                        .repo
-                        .as_ref()
-                        .map(|r| r.to_string())
-                        .unwrap_or_else(|| "all".into());
-                    let resolved_str = if gap.resolved { "yes" } else { "no" };
-                    let task_str = gap
-                        .task_created
-                        .as_ref()
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "-".into());
-                    let desc: String = gap.description.chars().take(40).collect();
-                    println!(
-                        "{:<30} {:<10} {:<10} {:<8} {}",
-                        gap.id, repo_str, resolved_str, task_str, desc,
-                    );
-                }
-                println!("\n({} gaps)", gaps.len());
-            }
-        }
-
-        HarnessAction::Metrics => {
-            let task_store = TaskStore::new(db);
-            let gate_store = GateStore::new(db);
-            let tasks = task_store.list(None, None)?;
-
-            // Collect gate reports for all tasks
-            let mut gate_reports = Vec::new();
-            let mut rejected_ids = Vec::new();
-            let mut merged_ids = Vec::new();
-
-            for task in &tasks {
-                let reports = gate_store.get_all_for_task(&task.id)?;
-                for report in reports {
-                    gate_reports.push((task.id.clone(), report));
-                }
-                match &task.status {
-                    TaskStatus::Rejected { .. } => rejected_ids.push(task.id.clone()),
-                    TaskStatus::Merged { .. } => merged_ids.push(task.id.clone()),
-                    _ => {}
-                }
-            }
-
-            let gaps = store.list_gaps(None)?;
-            let metrics = HarnessMetrics::compute(&gate_reports, &rejected_ids, &merged_ids, &gaps);
-
-            println!("=== Harness Effectiveness Metrics ===\n");
-
-            if metrics.checks.is_empty() {
-                println!("No gate check data available yet.");
-            } else {
-                println!(
-                    "{:<20} {:<8} {:<6} {:<6} {:<6} {:<6} {:<10} {:<10}",
-                    "CHECK", "RUNS", "TP", "FP", "FN", "TN", "DETECT%", "PRECIS%"
-                );
-                println!("{}", "-".repeat(80));
-                for c in &metrics.checks {
-                    println!(
-                        "{:<20} {:<8} {:<6} {:<6} {:<6} {:<6} {:<10.1} {:<10.1}",
-                        c.check_name,
-                        c.total_runs,
-                        c.true_positives,
-                        c.false_positives,
-                        c.false_negatives,
-                        c.true_negatives,
-                        c.detection_rate() * 100.0,
-                        c.precision() * 100.0,
-                    );
-                }
-
-                if let Some(best) = metrics.best_detection_check() {
-                    println!(
-                        "\nBest detection rate: {} ({:.1}%)",
-                        best.check_name,
-                        best.detection_rate() * 100.0
-                    );
-                }
-            }
-
-            println!("\nHarness gaps:");
-            println!("  Total:    {}", metrics.total_gaps);
-            println!("  Resolved: {}", metrics.resolved_gaps);
-            println!("  Tasks:    {}", metrics.tasks_created);
-
-            // Show latest self-test results if available
-            if let Some(latest) = store.latest_self_test()? {
-                println!("\nLatest self-test:");
-                println!("  Mutations tested: {}", latest.total);
-                println!("  Caught: {}", latest.caught_count);
-                println!("  Missed: {}", latest.missed_count);
-                println!("  Score: {:.1}%", latest.mutation_score * 100.0);
-            }
-        }
-
-        HarnessAction::Show { id } => match store.get_gap(&id)? {
-            Some(gap) => {
-                println!("{}", serde_json::to_string_pretty(&gap)?);
-            }
-            None => {
-                println!("Harness gap not found: {id}");
-            }
-        },
-
-        HarnessAction::AddGap {
-            description,
-            check,
-            repo,
-        } => {
-            let gap = HarnessGap {
-                id: format!("gap-manual-{}", Utc::now().timestamp_millis() % 100_000),
-                repo: repo.map(RepoName::new),
-                description: description.clone(),
-                suggested_check: check.clone(),
-                source: thrum_core::harness::GapSource::Manual {
-                    reporter: "cli".into(),
-                },
-                task_created: None,
-                resolved: false,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            };
-            store.store_gap(&gap)?;
-            println!("Created harness gap: {}", gap.id);
-            println!("  Description: {description}");
-            println!("  Suggested check: {check}");
-        }
-
-        HarnessAction::Resolve { id } => match store.get_gap(&id)? {
-            Some(mut gap) => {
-                gap.mark_resolved();
-                store.store_gap(&gap)?;
-                println!("Resolved harness gap: {id}");
-            }
-            None => {
-                anyhow::bail!("harness gap not found: {id}");
-            }
-        },
-
-        HarnessAction::CreateTask { id, repo } => {
-            let gap = store
-                .get_gap(&id)?
-                .context(format!("harness gap not found: {id}"))?;
-
-            let task_store = TaskStore::new(db);
-            let repo_name = RepoName::new(&repo);
-            let task = harness::create_harness_improvement_task(&gap, repo_name);
-            let task = task_store.insert(task)?;
-            println!("Created task {}: {}", task.id, task.title);
-
-            // Update gap with task reference
-            let mut gap = gap;
-            gap.set_task_created(task.id.clone());
-            store.store_gap(&gap)?;
-            println!("Updated gap {} with task reference", gap.id);
-        }
-
-        HarnessAction::SelfTest { repo } => {
-            println!("=== Harness Self-Test ===\n");
-            println!("Repo: {repo}");
-            println!("Generating standard mutations...\n");
-
-            let mutations = harness::standard_rust_mutations();
-            println!("Standard mutations ({}):", mutations.len());
-            for m in &mutations {
-                println!(
-                    "  - {} (expected: {} / {})",
-                    m.description, m.expected_gate, m.expected_check
-                );
-            }
-
-            println!("\nNote: Full self-test execution requires running gate checks");
-            println!("against mutated code. Use `thrum run` with self-test mode");
-            println!("or run mutations manually and record results.\n");
-
-            // Store a placeholder summary showing the available mutations
-            let summary = SelfTestSummary::from_results(vec![]);
-            let key = store.store_self_test(&summary)?;
-            println!("Stored self-test plan: {key}");
-            println!(
-                "Mutation score: {:.1}% (no mutations tested yet)",
-                summary.mutation_score * 100.0
-            );
-        }
-
-        HarnessAction::SelfTestResults => {
-            if let Some(latest) = store.latest_self_test()? {
-                println!("=== Latest Self-Test Results ===\n");
-                println!("Tested: {}", latest.tested_at);
-                println!("Total mutations: {}", latest.total);
-                println!("Caught: {}", latest.caught_count);
-                println!("Missed: {}", latest.missed_count);
-                println!("Mutation score: {:.1}%\n", latest.mutation_score * 100.0);
-
-                if !latest.results.is_empty() {
-                    println!("{:<40} {:<10} {:<20}", "MUTATION", "STATUS", "CAUGHT BY");
-                    println!("{}", "-".repeat(70));
-                    for r in &latest.results {
-                        let status = if r.caught { "CAUGHT" } else { "MISSED" };
-                        let caught_by = r.caught_by.as_deref().unwrap_or("-");
-                        println!(
-                            "{:<40} {:<10} {:<20}",
-                            r.mutation.description, status, caught_by
-                        );
-                    }
-                }
-
-                let missed = latest.missed_mutations();
-                if !missed.is_empty() {
-                    println!("\nMissed mutations (harness gaps):");
-                    for m in &missed {
-                        println!("  - {}", m.mutation.description);
-                    }
-                }
-            } else {
-                println!(
-                    "No self-test results found. Run `thrum harness self-test --repo <repo>` first."
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn cmd_status(db: &redb::Database, config_path: &Path) -> Result<()> {
+fn cmd_status(db: &redb::Database) -> Result<()> {
     let store = TaskStore::new(db);
     let counts = store.status_counts()?;
 
@@ -2351,183 +1839,6 @@ fn cmd_status(db: &redb::Database, config_path: &Path) -> Result<()> {
     }
     let total: usize = counts.values().sum();
     println!("  {:<20} {total}", "total");
-
-    if config_path.exists() {
-        println!("\nConsistency: run `thrum check` for full report");
-    }
-
-    Ok(())
-}
-
-fn cmd_check(config_path: &Path) -> Result<()> {
-    let repos_config = ReposConfig::load(config_path)?;
-    let mut repo_paths: HashMap<RepoName, &std::path::Path> = HashMap::new();
-    for repo in &repos_config.repo {
-        repo_paths.insert(repo.name.clone(), &repo.path);
-    }
-
-    let report = check_consistency(&repo_paths)?;
-
-    println!("=== Consistency Report ===\n");
-    println!("wasmparser versions:");
-    for (repo, ver) in &report.wasmparser_versions {
-        println!("  {repo}: {ver}");
-    }
-    println!("\nRust editions:");
-    for (repo, ed) in &report.rust_editions {
-        println!("  {repo}: {ed}");
-    }
-
-    if report.issues.is_empty() {
-        println!("\nNo issues found.");
-    } else {
-        println!("\nIssues ({}):", report.issues.len());
-        for issue in &report.issues {
-            println!("  - {issue}");
-        }
-    }
-
-    Ok(())
-}
-
-fn cmd_trace(db: &redb::Database, action: TraceAction) -> Result<()> {
-    let trace_store = TraceStore::new(db);
-
-    match action {
-        TraceAction::Export { output, version } => {
-            let mut needs_json = NeedsJson::new("Thrum", &version);
-            let task_store = TaskStore::new(db);
-            for task in task_store.list(None, None)? {
-                for record in trace_store.get_for_task(task.id.0)? {
-                    for need in trace_record_to_needs(&record) {
-                        needs_json.add(need);
-                    }
-                }
-            }
-            let json = needs_json.to_json()?;
-            if let Some(parent) = output.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&output, &json)?;
-            println!(
-                "Exported {} needs to {}",
-                needs_json.needs.len(),
-                output.display()
-            );
-        }
-        TraceAction::Rst { tool, output } => {
-            let rst = thrum_core::sphinx_needs::generate_traceability_rst(&tool);
-            let out_path =
-                output.unwrap_or_else(|| PathBuf::from(format!("docs/traceability/{tool}.rst")));
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&out_path, &rst)?;
-            println!("Generated RST at {}", out_path.display());
-        }
-        TraceAction::Gaps => {
-            let task_store = TaskStore::new(db);
-            println!("=== Traceability Gaps ===\n");
-            let mut has_gaps = false;
-            for task in task_store.list(None, None)? {
-                if let Some(ref req_id) = task.requirement_id {
-                    let records = trace_store.get_for_task(task.id.0)?;
-                    let has_test = records.iter().any(|r| {
-                        matches!(
-                            r.artifact,
-                            thrum_core::traceability::TraceArtifact::Test { .. }
-                        )
-                    });
-                    let has_proof = records.iter().any(|r| {
-                        matches!(
-                            r.artifact,
-                            thrum_core::traceability::TraceArtifact::Proof { .. }
-                        )
-                    });
-                    let has_review = records.iter().any(|r| {
-                        matches!(
-                            r.artifact,
-                            thrum_core::traceability::TraceArtifact::Review { .. }
-                        )
-                    });
-
-                    let mut gaps = Vec::new();
-                    if !has_test {
-                        gaps.push("test");
-                    }
-                    if !has_proof {
-                        gaps.push("proof");
-                    }
-                    if !has_review {
-                        gaps.push("review");
-                    }
-
-                    if !gaps.is_empty() {
-                        has_gaps = true;
-                        println!("  {} ({}): missing {}", req_id, task.repo, gaps.join(", "));
-                    }
-                }
-            }
-            if !has_gaps {
-                println!("  No gaps found.");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn cmd_safety() -> Result<()> {
-    use thrum_core::safety::*;
-
-    println!("=== Tool Safety Classification ===\n");
-    println!(
-        "{:<8} {:<5} {:<5} {:<6} {:<10} QUALIFICATION",
-        "TOOL", "TI", "TD", "TCL", "ASIL"
-    );
-    println!("{}", "-".repeat(70));
-
-    let tools = [
-        ("loom", ToolImpact::Ti2, ToolDetection::Td2, "ASIL B"),
-        ("synth", ToolImpact::Ti2, ToolDetection::Td3, "ASIL D"),
-        ("meld", ToolImpact::Ti2, ToolDetection::Td2, "QM"),
-    ];
-
-    for (name, ti, td, asil) in &tools {
-        let tcl = determine_tcl(*ti, *td);
-        let methods = qualification_methods(tcl);
-        let method_str = if methods.is_empty() {
-            "None required".to_string()
-        } else {
-            format!("{} methods", methods.len())
-        };
-        println!(
-            "{:<8} {:<5} {:<5} {:<6} {:<10} {}",
-            name,
-            format!("{ti:?}"),
-            format!("{td:?}"),
-            tcl,
-            asil,
-            method_str,
-        );
-    }
-
-    println!("\n=== Qualification Methods ===\n");
-    for (name, ti, td, _) in &tools {
-        let tcl = determine_tcl(*ti, *td);
-        let methods = qualification_methods(tcl);
-        if !methods.is_empty() {
-            println!("{name} ({tcl}):");
-            for m in methods {
-                println!("  - {m}");
-            }
-            println!();
-        }
-    }
-
-    println!("=== ASPICE Process Mapping ===\n");
-    for (stage, process) in pipeline_aspice_mapping() {
-        println!("  {stage:<40} → {process}");
-    }
 
     Ok(())
 }

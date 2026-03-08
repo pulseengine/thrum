@@ -427,9 +427,7 @@ pub async fn run_ci_loop(
     event_bus: &EventBus,
     repo_path: &Path,
     agents_dir: &Path,
-    registry: &crate::backend::BackendRegistry,
     roles: Option<&thrum_core::role::RolesConfig>,
-    worktrees_dir: &Path,
     mut task: Task,
 ) -> Result<()> {
     let (
@@ -598,9 +596,7 @@ pub async fn run_ci_loop(
                     event_bus,
                     repo_path,
                     agents_dir,
-                    registry,
                     roles,
-                    worktrees_dir,
                     &mut task,
                     pr_number,
                     &pr_url,
@@ -627,9 +623,7 @@ async fn dispatch_ci_fixer(
     event_bus: &EventBus,
     repo_path: &Path,
     agents_dir: &Path,
-    registry: &crate::backend::BackendRegistry,
     roles: Option<&thrum_core::role::RolesConfig>,
-    _worktrees_dir: &Path,
     task: &mut Task,
     pr_number: u64,
     pr_url: &str,
@@ -643,13 +637,14 @@ async fn dispatch_ci_fixer(
 
     // Load the ci_fixer prompt template
     let ci_fixer_prompt_file = agents_dir.join("ci_fixer.md");
-    let system_prompt = crate::claude::load_agent_prompt(&ci_fixer_prompt_file, None)
+    let system_prompt = crate::claude_code::load_agent_prompt(&ci_fixer_prompt_file, None)
         .await
         .unwrap_or_else(|_| default_ci_fixer_prompt());
 
-    // Build the prompt
-    let prompt = format!(
-        "## CI Fix Required\n\n\
+    // Build the full prompt with system context
+    let full_prompt = format!(
+        "{system_prompt}\n\n\
+         ## CI Fix Required\n\n\
          **Task**: {} ({})\n\
          **PR**: #{pr_number} ({pr_url})\n\
          **Branch**: {branch}\n\
@@ -666,33 +661,38 @@ async fn dispatch_ci_fixer(
         task.id, task.title
     );
 
-    // Resolve the ci_fixer backend
-    let (agent, _role_budget) = if let Some(roles) = roles {
-        let role = roles.ci_fixer();
-        let backend = registry
-            .resolve_role(&role)
-            .or_else(|| registry.agent())
-            .context("no backend available for ci_fixer role")?;
-        let budget = role.budget_usd.unwrap_or(3.0);
-        (backend, budget)
-    } else {
-        let backend = registry.agent().context("no agent backend available")?;
-        (backend, 3.0)
-    };
+    // Get role config
+    let role = roles
+        .map(|r| r.ci_fixer())
+        .unwrap_or_else(|| thrum_core::role::AgentRole {
+            backend: "opus".into(),
+            prompt_template: "agents/ci_fixer.md".into(),
+            budget_usd: Some(3.0),
+            timeout_secs: Some(600),
+            timeout_recovery: thrum_core::role::TimeoutRecoveryStrategy::Retry,
+        });
+
+    let agent_id = thrum_core::agent::AgentId(format!("ci_fixer-{}", task.id));
 
     tracing::info!(
         task_id = %task.id,
-        backend = agent.name(),
         "invoking ci_fixer agent"
     );
 
-    // Invoke the ci_fixer agent — it works on the repo directly
-    // (the branch should already be checked out or available)
-    let request = crate::backend::AiRequest::new(&prompt)
-        .with_system(system_prompt)
-        .with_cwd(repo_path.to_path_buf());
+    let agent_config = crate::claude_code::AgentConfig {
+        prompt: full_prompt,
+        cwd: repo_path.to_path_buf(),
+        max_budget_usd: role.budget_usd.unwrap_or(3.0),
+        model: "claude-opus-4-6".into(),
+        resume_session_id: None,
+        agent: None,
+        worktree: false,
+        permission_mode: "auto".into(),
+        timeout_secs: role.timeout_secs.unwrap_or(600),
+    };
 
-    let result = agent.invoke(&request).await?;
+    let result =
+        crate::claude_code::invoke_streaming(&agent_config, event_bus, &agent_id, &task.id).await?;
 
     if result.exit_code.is_some_and(|c| c != 0) && !result.timed_out {
         tracing::warn!(
